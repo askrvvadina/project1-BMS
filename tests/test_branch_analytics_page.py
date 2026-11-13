@@ -166,7 +166,6 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         with self.app.app_context():
             targets = BranchSalesTarget.query.filter_by(branch_id=self.ids["branch_a"]).one()
             self.assertEqual(targets.daily_target, Decimal("20000.25"))
-            self.assertEqual(targets.monthly_target, Decimal("600000.50"))
 
     def test_current_progress_uses_actual_paid_revenue(self):
         with self.app.app_context():

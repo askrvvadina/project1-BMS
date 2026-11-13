@@ -3731,6 +3731,23 @@ textarea,
     grid-column: 1 / -1;
 }
 
+.target-deviation.positive {
+    color: #176b45;
+}
+
+.target-deviation.negative {
+    color: #b33a3a;
+}
+
+.branch-trend-chart {
+    height: 260px;
+    margin-top: 18px;
+}
+
+.branch-trend-chart h4 {
+    margin: 0 0 8px;
+}
+
 @media (max-width: 560px) {
     .branch-target-form {
         grid-template-columns: 1fr;

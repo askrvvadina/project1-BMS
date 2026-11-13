@@ -1,4 +1,6 @@
-from decimal import Decimal, InvalidOperation
+import calendar
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy.exc import IntegrityError
 
@@ -8,6 +10,26 @@ from app.models import Branch, BranchSalesTarget, User
 DEFAULT_DAILY_TARGET = Decimal("15000.00")
 DEFAULT_MONTHLY_TARGET = Decimal("450000.00")
 MAX_TARGET = Decimal("9999999999.99")
+
+
+def calendar_days_in_month(year, month):
+    return calendar.monthrange(year, month)[1]
+
+
+def calculate_monthly_sales_target(daily_target, year, month):
+    daily_target = Decimal(str(daily_target if daily_target is not None else 0)).quantize(Decimal("0.01"))
+    return (daily_target * calendar_days_in_month(year, month)).quantize(Decimal("0.01"))
+
+
+def calculate_required_daily_sales(monthly_target, monthly_actual, current_date):
+    monthly_target = Decimal(str(monthly_target if monthly_target is not None else 0)).quantize(Decimal("0.01"))
+    monthly_actual = Decimal(str(monthly_actual if monthly_actual is not None else 0)).quantize(Decimal("0.01"))
+    remaining_target = max(monthly_target - monthly_actual, Decimal("0.00"))
+    days_in_month = calendar_days_in_month(current_date.year, current_date.month)
+    remaining_days = max(days_in_month - current_date.day + 1, 0)
+    if remaining_days == 0:
+        return Decimal("0.00")
+    return (remaining_target / Decimal(remaining_days)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def validate_sales_target(value, field_name="Sales target"):
@@ -76,10 +98,11 @@ def calculate_target_progress(target, actual_revenue):
 def calculate_branch_target_progress(branch_ids, current_date=None):
     """Calculate current-day and current-month progress for an authorized scope."""
     from datetime import date
-    from app.financial import calculate_branch_performance
+    from app.financial import calculate_branch_performance, calculate_daily_sales_revenue
 
     current_date = current_date or date.today()
     month_start = current_date.replace(day=1)
+    days_in_month = calendar_days_in_month(current_date.year, current_date.month)
     if branch_ids is None or not branch_ids:
         return []
 
@@ -110,30 +133,61 @@ def calculate_branch_target_progress(branch_ids, current_date=None):
         targets = targets_by_branch_id.get(branch.id)
         if targets is None:
             daily_target = DEFAULT_DAILY_TARGET
-            monthly_target = DEFAULT_MONTHLY_TARGET
         else:
             daily_target = targets.daily_target
-            monthly_target = targets.monthly_target
-        daily_progress = calculate_target_progress(daily_target, daily.get(branch.id, Decimal("0.00")))
-        monthly_progress = calculate_target_progress(monthly_target, monthly.get(branch.id, Decimal("0.00")))
+        monthly_target = calculate_monthly_sales_target(
+            daily_target, current_date.year, current_date.month
+        )
+        daily_actual = daily.get(branch.id, Decimal("0.00"))
+        monthly_actual = monthly.get(branch.id, Decimal("0.00"))
+        daily_progress = calculate_target_progress(daily_target, daily_actual)
+        monthly_progress = calculate_target_progress(monthly_target, monthly_actual)
+        remaining_target = max(monthly_target - monthly_actual, Decimal("0.00"))
+        required_daily = calculate_required_daily_sales(monthly_target, monthly_actual, current_date)
+        trend = calculate_daily_sales_revenue(month_start, current_date, branch_id=branch.id)
+        cumulative_actual = Decimal("0.00")
+        actual_trend = []
+        planned_trend = []
+        labels = []
+        elapsed_day = 0
+        for label, value in zip(trend["labels"], trend["values"]):
+            elapsed_day += 1
+            labels.append(label)
+            cumulative_actual += Decimal(str(value)).quantize(Decimal("0.01"))
+            actual_trend.append(float(cumulative_actual))
+            planned_trend.append(float((daily_target * elapsed_day).quantize(Decimal("0.01"))))
+        future_labels = []
+        for offset in range(current_date.day, days_in_month):
+            future_date = month_start + timedelta(days=offset)
+            future_labels.append(future_date.strftime("%d.%m"))
+            actual_trend.append(None)
+            planned_trend.append(float((daily_target * (offset + 1)).quantize(Decimal("0.01"))))
         results.append({
             "branch_id": branch.id,
             "branch_name": branch.name,
             "daily_target": daily_target,
-            "daily_revenue": daily.get(branch.id, Decimal("0.00")),
+            "daily_revenue": daily_actual,
+            "daily_deviation": daily_actual - daily_target,
             "daily_achievement_percentage": daily_progress["achievement_percentage"],
             "daily_remaining_amount": daily_progress["remaining_amount"],
             "daily_is_unset": daily_progress["is_unset"],
             "monthly_target": monthly_target,
-            "monthly_revenue": monthly.get(branch.id, Decimal("0.00")),
+            "monthly_revenue": monthly_actual,
+            "monthly_deviation": monthly_actual - monthly_target,
             "monthly_achievement_percentage": monthly_progress["achievement_percentage"],
             "monthly_remaining_amount": monthly_progress["remaining_amount"],
             "monthly_is_unset": monthly_progress["is_unset"],
+            "remaining_monthly_target": remaining_target,
+            "required_daily_sales": required_daily,
+            "remaining_calendar_days": max(days_in_month - current_date.day + 1, 0),
+            "trend_labels": labels + future_labels,
+            "trend_actual": actual_trend,
+            "trend_planned": planned_trend,
         })
     return results
 
 
-def update_branch_sales_targets(branch_id, daily_target, monthly_target, actor):
+def update_branch_sales_targets(branch_id, daily_target, monthly_target=None, actor=None):
     if not isinstance(actor, User) or (actor.role or "").lower() != "admin":
         raise PermissionError("Only administrators can modify branch sales targets.")
 
@@ -142,9 +196,13 @@ def update_branch_sales_targets(branch_id, daily_target, monthly_target, actor):
         raise ValueError("Branch does not exist.")
 
     daily_target = validate_sales_target(daily_target, "Daily sales target")
-    monthly_target = validate_sales_target(monthly_target, "Monthly sales target")
     targets = get_branch_sales_targets(branch.id, create_defaults=True)
     targets.daily_target = daily_target
-    targets.monthly_target = monthly_target
+    # Keep the legacy column synchronized, but never use it for calculations.
+    targets.monthly_target = calculate_monthly_sales_target(
+        daily_target,
+        date.today().year,
+        date.today().month,
+    )
     db.session.commit()
     return targets

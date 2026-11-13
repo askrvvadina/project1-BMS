@@ -4139,7 +4139,7 @@ def create_app(config=None):
             update_branch_sales_targets(
                 branch_id,
                 request.form.get("daily_target", ""),
-                request.form.get("monthly_target", ""),
+                None,
                 user,
             )
         except (ValueError, PermissionError) as error:

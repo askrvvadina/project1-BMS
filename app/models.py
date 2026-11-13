@@ -61,6 +61,7 @@ class BranchSalesTarget(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     branch_id = db.Column(db.Integer, db.ForeignKey("branches.id", ondelete="CASCADE"), nullable=False)
     daily_target = db.Column(db.Numeric(12, 2), nullable=False, default=Decimal("15000.00"))
+    # Compatibility column for pre-derivation deployments; calculations derive it from daily_target.
     monthly_target = db.Column(db.Numeric(12, 2), nullable=False, default=Decimal("450000.00"))
 
     branch = db.relationship("Branch", back_populates="sales_target")

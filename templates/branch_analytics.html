@@ -35,6 +35,9 @@
             <div class="panel-header"><h3>{{ branch.branch_name }}</h3></div>
             <div class="target-period">
                 <div class="target-period-head"><strong>День</strong><span>{{ '%.2f'|format(branch.daily_revenue) }} / {{ 'Не задан' if branch.daily_is_unset else ('%.2f сом'|format(branch.daily_target)) }}</span></div>
+                {% if not branch.daily_is_unset %}
+                <p class="target-deviation {{ 'positive' if branch.daily_deviation >= 0 else 'negative' }}">Отклонение за день: {{ '+' if branch.daily_deviation > 0 else '' }}{{ '%.2f'|format(branch.daily_deviation) }} сом</p>
+                {% endif %}
                 {% if branch.daily_is_unset %}
                 <span class="target-status">Не задан</span>
                 {% else %}
@@ -54,11 +57,13 @@
                 </div>
                 <p>{{ '%.2f'|format(branch.monthly_achievement_percentage) }}% выполнено; осталось {{ '%.2f'|format(branch.monthly_remaining_amount) }} сом</p>
                 {% endif %}
+                <p class="target-deviation {{ 'positive' if branch.monthly_deviation >= 0 else 'negative' }}">Отклонение за месяц: {{ '+' if branch.monthly_deviation > 0 else '' }}{{ '%.2f'|format(branch.monthly_deviation) }} сом</p>
+                <p>Оставшиеся календарные дни: {{ branch.remaining_calendar_days }}. Остаток цели: {{ '%.2f'|format(branch.remaining_monthly_target) }} сом.</p>
+                <p><strong>Нужная средняя дневная выручка: {{ '%.2f'|format(branch.required_daily_sales) }} сом</strong></p>
             </div>
             {% if can_edit_targets %}
             <form method="post" action="{{ url_for('update_branch_targets', branch_id=branch.branch_id) }}" class="branch-target-form">
                 <label>Дневная цель <input type="number" min="0" step="0.01" name="daily_target" value="{{ branch.daily_target }}" required></label>
-                <label>Месячная цель <input type="number" min="0" step="0.01" name="monthly_target" value="{{ branch.monthly_target }}" required></label>
                 <button class="primary-btn" type="submit">Сохранить цели</button>
             </form>
             {% endif %}
@@ -68,6 +73,22 @@
     {% else %}
     <div class="empty-state-box"><p>Нет доступных филиалов.</p></div>
     {% endif %}
+</section>
+
+<section class="panel-card branch-trends-card">
+    <div class="panel-header">
+        <div>
+            <h3>Тренд выполнения за {{ current_progress_date[5:7] }}/{{ current_progress_date[0:4] }}</h3>
+            <p class="dashboard-chart-empty">Накопленная фактическая выручка и план. Будущие продажи не прогнозируются.</p>
+        </div>
+    </div>
+    {% for branch in target_progress %}
+    <div class="branch-trend-chart">
+        <h4>{{ branch.branch_name }}</h4>
+        <canvas id="branchTargetTrend-{{ branch.branch_id }}" height="220" aria-label="Тренд целей для {{ branch.branch_name }}"></canvas>
+        <script id="branchTargetTrendData-{{ branch.branch_id }}" type="application/json">{{ {'labels': branch.trend_labels, 'actual': branch.trend_actual, 'planned': branch.trend_planned}|tojson }}</script>
+    </div>
+    {% endfor %}
 </section>
 
 <section class="panel-card">
@@ -99,4 +120,6 @@
     <div class="empty-state-box"><p>Нет доступных филиалов.</p></div>
     {% endif %}
 </section>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+<script src="{{ url_for('static', filename='js/branch_analytics.js') }}" defer></script>
 {% endblock %}

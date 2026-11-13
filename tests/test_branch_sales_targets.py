@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import sqlite3
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from app.sales_targets import (
     DEFAULT_DAILY_TARGET,
     DEFAULT_MONTHLY_TARGET,
     MAX_TARGET,
+    calculate_monthly_sales_target,
+    calculate_required_daily_sales,
     get_branch_sales_targets,
     update_branch_sales_targets,
 )
@@ -78,7 +81,13 @@ class BranchSalesTargetTests(unittest.TestCase):
                 actor,
             )
             self.assertEqual(targets.daily_target, Decimal("20000.12"))
-            self.assertEqual(targets.monthly_target, Decimal("600000.34"))
+            current_month = date.today()
+            self.assertEqual(
+                targets.monthly_target,
+                calculate_monthly_sales_target(
+                    Decimal("20000.12"), current_month.year, current_month.month
+                ),
+            )
 
     def test_manager_cannot_update_targets(self):
         with self.app.app_context():
@@ -106,7 +115,6 @@ class BranchSalesTargetTests(unittest.TestCase):
                 actor,
             )
             self.assertEqual(targets.daily_target, Decimal("9999999999.99"))
-            self.assertEqual(targets.monthly_target, Decimal("1234567890.12"))
 
     def test_duplicate_configuration_is_rejected(self):
         with self.app.app_context():
@@ -131,6 +139,38 @@ class BranchSalesTargetTests(unittest.TestCase):
             get_branch_sales_targets(self.branch_a_id, create_defaults=True)
             self.assertEqual(Branch.query.count(), branch_count)
             self.assertEqual(db.session.get(Branch, self.branch_a_id).name, "Target Branch A")
+
+    def test_monthly_target_uses_calendar_month_length(self):
+        daily = Decimal("15000.00")
+        expected_days = {
+            (2023, 2): Decimal("420000.00"),
+            (2024, 2): Decimal("435000.00"),
+            (2026, 11): Decimal("450000.00"),
+            (2026, 12): Decimal("465000.00"),
+        }
+        for (year, month), expected in expected_days.items():
+            with self.subTest(year=year, month=month):
+                self.assertEqual(calculate_monthly_sales_target(daily, year, month), expected)
+
+    def test_required_daily_sales_includes_today(self):
+        self.assertEqual(
+            calculate_required_daily_sales(Decimal("300.00"), Decimal("100.00"), date(2026, 11, 29)),
+            Decimal("100.00"),
+        )
+        self.assertEqual(
+            calculate_required_daily_sales(Decimal("300.00"), Decimal("100.00"), date(2026, 11, 30)),
+            Decimal("200.00"),
+        )
+
+    def test_required_daily_sales_handles_completed_month_and_overachievement(self):
+        self.assertEqual(
+            calculate_required_daily_sales(Decimal("300.00"), Decimal("300.00"), date(2026, 2, 28)),
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            calculate_required_daily_sales(Decimal("300.00"), Decimal("400.00"), date(2026, 2, 28)),
+            Decimal("0.00"),
+        )
 
     def test_prepared_migration_isolated_and_repeatable(self):
         from migrations.phase9_branch_sales_targets import migrate
