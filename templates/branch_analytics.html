@@ -4,6 +4,23 @@
 {% block page_title %}Аналитика филиалов{% endblock %}
 
 {% block content %}
+<section class="panel-card dashboard-filter-card">
+    <div class="panel-header">
+        <div>
+            <h3>Месячный отчёт по филиалу</h3>
+            <p class="dashboard-chart-empty">Дневной план, фактические продажи и выполнение цели за месяц.</p>
+        </div>
+        <a
+            class="primary-btn"
+            href="{{ url_for(
+                'branch_sales_report',
+                analytics_start_date=filter_start_date,
+                analytics_end_date=filter_end_date
+            ) }}"
+        >Открыть отчёт</a>
+    </div>
+</section>
+
 <section class="panel-card dashboard-filter-card" aria-label="Фильтры аналитики филиалов">
     <form method="get" action="{{ url_for('analytics') }}" class="dashboard-filter-form">
         <div class="dashboard-filter-field">

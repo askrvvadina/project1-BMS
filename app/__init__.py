@@ -13,7 +13,7 @@ from functools import wraps
 from urllib.parse import urlsplit
 
 import click
-from flask import Flask, abort, current_app, flash, jsonify, make_response, redirect, render_template, request, session, url_for
+from flask import Flask, abort, current_app, flash, jsonify, make_response, redirect, render_template, request, send_file, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import and_, or_, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
@@ -4121,6 +4121,263 @@ def create_app(config=None):
             current_progress_date=today.isoformat(),
             filter_start_date=start_value if invalid_dates else date_from.isoformat(),
             filter_end_date=end_value if invalid_dates else date_to.isoformat(),
+        )
+
+    @app.route("/branch-reports")
+    @login_required
+    @role_required("admin", "manager", "employee")
+    def branch_sales_report():
+        from app.branch_reports import (
+            MAX_REPORT_PERIOD_DAYS,
+            build_monthly_branch_comparison_workbook,
+            build_monthly_branch_sales_workbook,
+            calculate_monthly_branch_sales_comparison,
+            calculate_monthly_branch_sales_report,
+            resolve_report_period,
+        )
+
+        user = db.session.get(models.User, session.get("user_id"))
+        if user is None:
+            session.clear()
+            flash("Сеанс завершён. Войдите в систему снова.", "error")
+            return redirect(url_for("login"))
+
+        role = (user.role or "").lower()
+        if role == "employee":
+            assigned_branch_id = models.resolve_employee_branch_id(user)
+            if assigned_branch_id is None:
+                return render_template("403.html", requested_path=request.path), 403
+            available_branches = models.Branch.query.filter_by(
+                id=assigned_branch_id
+            ).all()
+        elif role in {"admin", "manager"}:
+            available_branches = models.Branch.query.order_by(
+                models.Branch.name.asc()
+            ).all()
+        else:
+            return render_template("403.html", requested_path=request.path), 403
+
+        today = date.today()
+        month_value = request.args.get("month", today.strftime("%Y-%m")).strip()
+        try:
+            if len(month_value) != 7:
+                raise ValueError
+            report_month = date.fromisoformat(f"{month_value}-01")
+            if report_month.strftime("%Y-%m") != month_value:
+                raise ValueError
+        except (TypeError, ValueError):
+            return render_template(
+                "branch_report.html",
+                branches=available_branches,
+                selected_branch_id=request.args.get("branch_id"),
+                selected_month=month_value,
+                selected_start_date=request.args.get("start_date", ""),
+                selected_end_date=request.args.get("end_date", ""),
+                report=None,
+                comparison_report=None,
+                error="Укажите месяц в формате ГГГГ-ММ.",
+            ), 400
+
+        start_date_value = request.args.get("start_date", "").strip()
+        end_date_value = request.args.get("end_date", "").strip()
+        start_date = None
+        end_date = None
+        if bool(start_date_value) != bool(end_date_value):
+            return render_template(
+                "branch_report.html",
+                branches=available_branches,
+                selected_branch_id=request.args.get("branch_id"),
+                selected_month=month_value,
+                selected_start_date=start_date_value,
+                selected_end_date=end_date_value,
+                report=None,
+                comparison_report=None,
+                error="Укажите обе даты периода: начало и конец.",
+            ), 400
+        if start_date_value:
+            try:
+                start_date = date.fromisoformat(start_date_value)
+                end_date = date.fromisoformat(end_date_value)
+                if (
+                    start_date.isoformat() != start_date_value
+                    or end_date.isoformat() != end_date_value
+                ):
+                    raise ValueError
+            except (TypeError, ValueError):
+                return render_template(
+                    "branch_report.html",
+                    branches=available_branches,
+                    selected_branch_id=request.args.get("branch_id"),
+                    selected_month=month_value,
+                    selected_start_date=start_date_value,
+                    selected_end_date=end_date_value,
+                    report=None,
+                    comparison_report=None,
+                    error="Укажите корректные даты в формате ГГГГ-ММ-ДД.",
+                ), 400
+            try:
+                start_date, end_date, _ = resolve_report_period(
+                    report_month.year,
+                    report_month.month,
+                    start_date,
+                    end_date,
+                )
+            except ValueError as error:
+                error_message = str(error)
+                if "on or before" in error_message:
+                    error_message = "Дата начала периода не может быть позже даты окончания."
+                elif "cannot exceed" in error_message:
+                    error_message = (
+                        f"Период не может превышать {MAX_REPORT_PERIOD_DAYS} дней."
+                    )
+                else:
+                    raise
+                return render_template(
+                    "branch_report.html",
+                    branches=available_branches,
+                    selected_branch_id=request.args.get("branch_id"),
+                    selected_month=month_value,
+                    selected_start_date=start_date_value,
+                    selected_end_date=end_date_value,
+                    report=None,
+                    comparison_report=None,
+                    error=error_message,
+                ), 400
+
+        requested_branch_id = request.args.get("branch_id")
+        comparison_requested = requested_branch_id == "all"
+        selected_branch_id = None
+        if role == "employee":
+            selected_branch_id = assigned_branch_id
+            if comparison_requested:
+                selected_branch_id = "all"
+            elif requested_branch_id is not None:
+                try:
+                    requested_id = int(requested_branch_id)
+                except (TypeError, ValueError):
+                    return render_template(
+                        "branch_report.html",
+                        branches=available_branches,
+                        selected_branch_id=selected_branch_id,
+                        selected_month=month_value,
+                        report=None,
+                        comparison_report=None,
+                        error="Некорректный филиал.",
+                    ), 400
+                if requested_id != assigned_branch_id:
+                    return render_template(
+                        "403.html", requested_path=request.path
+                    ), 403
+        elif comparison_requested:
+            selected_branch_id = "all"
+        elif requested_branch_id is not None:
+            try:
+                selected_branch_id = int(requested_branch_id)
+            except (TypeError, ValueError):
+                return render_template(
+                    "branch_report.html",
+                    branches=available_branches,
+                    selected_branch_id=None,
+                    selected_month=month_value,
+                    report=None,
+                    comparison_report=None,
+                    error="Некорректный филиал.",
+                ), 400
+            if selected_branch_id not in {branch.id for branch in available_branches}:
+                return render_template(
+                    "branch_report.html",
+                    branches=available_branches,
+                    selected_branch_id=None,
+                    selected_month=month_value,
+                    report=None,
+                    comparison_report=None,
+                    error="Выбранный филиал не найден.",
+                ), 400
+        elif available_branches:
+            selected_branch_id = available_branches[0].id
+
+        report = None
+        comparison_report = None
+        if comparison_requested and available_branches:
+            comparison_report = calculate_monthly_branch_sales_comparison(
+                available_branches,
+                report_month.year,
+                report_month.month,
+                reporting_date=today,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            if role == "employee":
+                comparison_report["total_label"] = "Assigned Branch Total"
+        elif selected_branch_id is not None:
+            report = calculate_monthly_branch_sales_report(
+                selected_branch_id,
+                report_month.year,
+                report_month.month,
+                reporting_date=today,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        if request.args.get("download") == "excel" and comparison_report is not None:
+            workbook = build_monthly_branch_comparison_workbook(
+                comparison_report, current_date=today
+            )
+            return send_file(
+                workbook,
+                as_attachment=True,
+                download_name=(
+                    (
+                        f"branch-report-comparison-{start_date.isoformat()}-"
+                        f"{end_date.isoformat()}.xlsx"
+                    )
+                    if start_date is not None
+                    else (
+                        f"branch-report-comparison-{report_month.year}-"
+                        f"{report_month.month:02d}.xlsx"
+                    )
+                ),
+                mimetype=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+            )
+
+        if request.args.get("download") == "excel" and report is not None:
+            workbook = build_monthly_branch_sales_workbook(report, current_date=today)
+            return send_file(
+                workbook,
+                as_attachment=True,
+                download_name=(
+                    (
+                        f"branch-report-{selected_branch_id}-"
+                        f"{start_date.isoformat()}-{end_date.isoformat()}.xlsx"
+                    )
+                    if start_date is not None
+                    else (
+                        f"branch-report-{selected_branch_id}-"
+                        f"{report_month.year}-{report_month.month:02d}.xlsx"
+                    )
+                ),
+                mimetype=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+            )
+
+        return render_template(
+            "branch_report.html",
+            branches=available_branches,
+            selected_branch_id=selected_branch_id,
+            selected_month=month_value,
+            selected_start_date=start_date_value,
+            selected_end_date=end_date_value,
+            report=report,
+            comparison_report=comparison_report,
+            error=None,
+            today=today,
+            current_year=today.year,
+            current_month=today.month,
         )
 
     @app.route("/branch-analytics/<int:branch_id>/targets", methods=["POST"])

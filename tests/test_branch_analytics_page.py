@@ -2,7 +2,10 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
+
+from openpyxl import load_workbook
 
 from app import create_app, db
 from app.models import Branch, BranchSalesTarget, Employee, Sale, User
@@ -183,9 +186,421 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         alpha_card = html[html.index("Alpha Analytics"):html.index("Beta Analytics")]
         self.assertIn("85.00 / 15000.00 сом", alpha_card)
 
+    def test_monthly_report_page_filters_branch_and_month(self):
+        response = self.client_for("manager").get(
+            f"/branch-reports?branch_id={self.ids['branch_b']}&month=2026-06"
+        )
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Beta Analytics — 06/2026", html)
+        self.assertIn('value="2026-06"', html)
+        self.assertIn("2026-06-30", html)
+        self.assertIn("55.00", html)
+        self.assertIn("Для прошлого месяца применена текущая дневная цель филиала.", html)
+        self.assertIn("<th>Date</th>", html)
+        self.assertIn("<th>Completion %</th>", html)
+        self.assertIn(
+            f'href="/branch-reports?branch_id={self.ids["branch_b"]}'
+            '&amp;month=2026-06&amp;download=excel" '
+            f'download="branch-report-{self.ids["branch_b"]}-2026-06.xlsx"',
+            html,
+        )
+        self.assertIn(
+            f'data-export-url="/branch-reports?branch_id={self.ids["branch_b"]}'
+            '&amp;month=2026-06&amp;download=excel"',
+            html,
+        )
+        self.assertIn("Share Excel", html)
+
+    def test_report_has_one_download_and_share_control_and_preserves_analytics_filters(self):
+        requests = (
+            f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
+            "&analytics_start_date=2026-06-01&analytics_end_date=2026-06-15",
+            "/branch-reports?branch_id=all&month=2026-06"
+            "&analytics_start_date=2026-06-01&analytics_end_date=2026-06-15",
+        )
+        for request_path in requests:
+            with self.subTest(request_path=request_path):
+                response = self.client_for("manager").get(request_path)
+                html = response.get_data(as_text=True)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(html.count(">Download Excel</a>"), 1)
+                self.assertEqual(html.count(">Share Excel</button>"), 1)
+                self.assertNotIn("branch-report-fallback-download", html)
+                self.assertEqual(html.count('id="branchReportShareFallback"'), 1)
+                self.assertIn('id="branchReportShareFallback" hidden', html)
+                self.assertIn(
+                    'href="/branch-analytics?start_date=2026-06-01&amp;end_date=2026-06-15"',
+                    html,
+                )
+                self.assertIn('href="https://web.whatsapp.com/"', html)
+
+    def test_analytics_report_link_carries_safe_date_filter_parameters(self):
+        response = self.client_for("manager").get(
+            "/branch-analytics?start_date=2026-06-10&end_date=2026-06-11"
+        )
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            'href="/branch-reports?analytics_start_date=2026-06-10'
+            '&amp;analytics_end_date=2026-06-11"',
+            html,
+        )
+
+    def test_monthly_comparison_uses_selected_month_and_authorized_branch_scope(self):
+        response = self.client_for("manager").get(
+            "/branch-reports?branch_id=all&month=2026-06"
+        )
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Сравнение филиалов — 06/2026", html)
+        self.assertIn('value="all" selected', html)
+        self.assertIn("Alpha Analytics", html)
+        self.assertIn("Beta Analytics", html)
+        self.assertIn("Monthly Actual", html)
+        self.assertIn("Network Total", html)
+        self.assertIn(
+            'href="/branch-reports?branch_id=all&amp;month=2026-06&amp;download=excel"',
+            html,
+        )
+
+        admin_response = self.client_for("admin").get(
+            "/branch-reports?branch_id=all&month=2026-06"
+        )
+        self.assertEqual(admin_response.status_code, 200)
+        self.assertIn("Beta Analytics", admin_response.get_data(as_text=True))
+
+        employee_response = self.client_for("employee").get(
+            "/branch-reports?branch_id=all&month=2026-06"
+        )
+        employee_html = employee_response.get_data(as_text=True)
+        self.assertEqual(employee_response.status_code, 200)
+        self.assertIn("Alpha Analytics", employee_html)
+        self.assertNotIn("Beta Analytics", employee_html)
+
+    def test_monthly_comparison_excel_matches_selected_month_and_employee_scope(self):
+        manager_response = self.client_for("manager").get(
+            "/branch-reports?branch_id=all&month=2026-06&download=excel"
+        )
+        self.assertEqual(manager_response.status_code, 200)
+        self.assertEqual(
+            manager_response.mimetype,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        self.assertEqual(
+            manager_response.headers["Content-Disposition"],
+            "attachment; filename=branch-report-comparison-2026-06.xlsx",
+        )
+        manager_sheet = load_workbook(
+            BytesIO(manager_response.data), data_only=True
+        )["Branch Comparison"]
+        self.assertEqual(manager_sheet["A2"].value, datetime(2026, 6, 1))
+        self.assertEqual(
+            [manager_sheet.cell(row=row, column=1).value for row in (6, 7, 8, 9)],
+            ["Alpha Analytics", "Beta Analytics", "Empty Analytics", "Network Total"],
+        )
+        self.assertEqual(manager_sheet["C6"].value, 170)
+        self.assertEqual(manager_sheet["C7"].value, 55)
+        self.assertEqual(manager_sheet["C9"].value, 225)
+        self.assertEqual(manager_sheet["E9"].number_format, "0.00%")
+
+        employee_response = self.client_for("employee").get(
+            "/branch-reports?branch_id=all&month=2026-06&download=excel"
+        )
+        self.assertEqual(employee_response.status_code, 200)
+        employee_sheet = load_workbook(
+            BytesIO(employee_response.data), data_only=True
+        )["Branch Comparison"]
+        self.assertEqual(employee_sheet["A6"].value, "Alpha Analytics")
+        self.assertEqual(employee_sheet["A7"].value, "Assigned Branch Total")
+        self.assertIsNone(employee_sheet["A8"].value)
+
+    def test_custom_range_filters_single_branch_report_and_excel(self):
+        url = (
+            f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
+            "&start_date=2026-06-10&end_date=2026-06-11"
+        )
+        response = self.client_for("manager").get(url)
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('value="2026-06-10"', html)
+        self.assertIn('value="2026-06-11"', html)
+        self.assertIn("2026-06-10", html)
+        self.assertIn("2026-06-11", html)
+        self.assertNotIn("2026-06-12", html)
+        self.assertIn("Итоги периода", html)
+        self.assertIn("30000.00", html)
+        self.assertIn("170.00", html)
+        self.assertIn("branch-report-", html)
+        self.assertIn("start_date=2026-06-10", html)
+        self.assertIn("end_date=2026-06-11", html)
+        self.assertIn('href="https://web.whatsapp.com/"', html)
+        self.assertIn('id="branchReportShareFallback"', html)
+        self.assertIn('id="branchReportStartDate"', html)
+        self.assertIn('id="branchReportEndDate"', html)
+
+        export = self.client_for("manager").get(
+            url + "&download=excel"
+        )
+        self.assertEqual(export.status_code, 200)
+        self.assertEqual(
+            export.headers["Content-Disposition"],
+            f"attachment; filename=branch-report-{self.ids['branch_a']}-"
+            "2026-06-10-2026-06-11.xlsx",
+        )
+        sheet = load_workbook(BytesIO(export.data), data_only=True)["Monthly Report"]
+        self.assertEqual(sheet["A2"].value, datetime(2026, 6, 10))
+        self.assertEqual(sheet["B2"].value, datetime(2026, 6, 11))
+        self.assertEqual(sheet["C6"].value, 90)
+        self.assertEqual(sheet["C7"].value, 80)
+        self.assertEqual(sheet["B9"].value, 30000)
+        self.assertEqual(sheet["C9"].value, 170)
+        self.assertEqual(sheet["E9"].value, 0.0057)
+        self.assertEqual(sheet["E9"].number_format, "0.00%")
+
+        cross_month_url = (
+            f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
+            "&start_date=2026-06-30&end_date=2026-07-02&download=excel"
+        )
+        cross_month_export = self.client_for("manager").get(cross_month_url)
+        self.assertEqual(cross_month_export.status_code, 200)
+        cross_month_sheet = load_workbook(
+            BytesIO(cross_month_export.data), data_only=True
+        )["Monthly Report"]
+        self.assertEqual(cross_month_sheet["A2"].value, datetime(2026, 6, 30))
+        self.assertEqual(cross_month_sheet["B2"].value, datetime(2026, 7, 2))
+        self.assertEqual(cross_month_sheet["B10"].value, 45000)
+        self.assertEqual(cross_month_sheet["C10"].value, 0)
+
+    def test_custom_range_comparison_xlsx_matches_authorized_scope_and_totals(self):
+        filters_url = (
+            "/branch-reports?branch_id=all&month=2026-06"
+            "&start_date=2026-06-10&end_date=2026-06-11"
+        )
+        page = self.client_for("manager").get(filters_url)
+        page_html = page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(
+            'data-export-url="/branch-reports?branch_id=all&amp;month=2026-06'
+            '&amp;start_date=2026-06-10&amp;end_date=2026-06-11&amp;download=excel"',
+            page_html,
+        )
+        self.assertIn(
+            'data-filename="branch-report-comparison-2026-06-10-2026-06-11.xlsx"',
+            page_html,
+        )
+
+        url = filters_url + "&download=excel"
+        response = self.client_for("manager").get(url)
+        self.assertEqual(response.status_code, 200)
+        sheet = load_workbook(BytesIO(response.data), data_only=True)[
+            "Branch Comparison"
+        ]
+        self.assertEqual(sheet["A2"].value, datetime(2026, 6, 10))
+        self.assertEqual(sheet["B2"].value, datetime(2026, 6, 11))
+        self.assertEqual(sheet["B6"].value, 30000)
+        self.assertEqual(sheet["C6"].value, 170)
+        self.assertEqual(sheet["C7"].value, 55)
+        self.assertEqual(sheet["C8"].value, 0)
+        self.assertEqual(sheet["C9"].value, 225)
+
+        employee_response = self.client_for("employee").get(url)
+        self.assertEqual(employee_response.status_code, 200)
+        employee_sheet = load_workbook(
+            BytesIO(employee_response.data), data_only=True
+        )["Branch Comparison"]
+        self.assertEqual(employee_sheet["A6"].value, "Alpha Analytics")
+        self.assertEqual(employee_sheet["A7"].value, "Assigned Branch Total")
+        self.assertIsNone(employee_sheet["A8"].value)
+
+    def test_custom_range_validation_and_branch_authorization(self):
+        client = self.client_for("manager")
+        base_url = (
+            f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
+        )
+        invalid_ranges = (
+            ("start_date=2026-02-30&end_date=2026-03-01", "корректные даты"),
+            ("start_date=2026-06-12&end_date=2026-06-10", "не может быть позже"),
+            ("start_date=2024-01-01&end_date=2025-01-01", "не может превышать 366 дней"),
+            ("start_date=2026-06-10", "Укажите обе даты периода"),
+            ("end_date=2026-06-10", "Укажите обе даты периода"),
+        )
+        for query, message in invalid_ranges:
+            with self.subTest(query=query):
+                response = client.get(f"{base_url}&{query}")
+                self.assertEqual(response.status_code, 400)
+                html = response.get_data(as_text=True)
+                self.assertIn(message, html)
+                if "start_date=2026-06-10" in query:
+                    self.assertIn('value="2026-06-10"', html)
+                self.assertIn(
+                    f'value="{self.ids["branch_a"]}" selected',
+                    html,
+                )
+
+        forbidden_url = (
+            f"/branch-reports?branch_id={self.ids['branch_b']}&month=2026-06"
+            "&start_date=2026-06-10&end_date=2026-06-11"
+        )
+        forbidden = self.client_for("employee").get(forbidden_url)
+        self.assertEqual(forbidden.status_code, 403)
+
+    def test_monthly_report_defaults_to_current_month(self):
+        response = self.client_for("admin").get(
+            f"/branch-reports?branch_id={self.ids['branch_a']}"
+        )
+        today = date.today()
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            f'value="{today.strftime("%Y-%m")}"',
+            html,
+        )
+
+    def test_monthly_report_invalid_month_and_branch_are_reported(self):
+        client = self.client_for("admin")
+        invalid_month = client.get(
+            f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-13"
+        )
+        self.assertEqual(invalid_month.status_code, 400)
+        self.assertIn(
+            "Укажите месяц в формате ГГГГ-ММ.",
+            invalid_month.get_data(as_text=True),
+        )
+
+        invalid_branch = client.get("/branch-reports?branch_id=999999&month=2026-06")
+        self.assertEqual(invalid_branch.status_code, 400)
+        self.assertIn(
+            "Выбранный филиал не найден.",
+            invalid_branch.get_data(as_text=True),
+        )
+
+    def test_employee_cannot_request_another_branch_report(self):
+        response = self.client_for("employee").get(
+            f"/branch-reports?branch_id={self.ids['branch_b']}&month=2026-06"
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_monthly_report_excel_download_matches_report_values(self):
+        with self.app.app_context():
+            db.session.add(BranchSalesTarget(
+                branch_id=self.ids["branch_a"],
+                daily_target=Decimal("100.00"),
+                monthly_target=Decimal("3000.00"),
+            ))
+            db.session.add(Sale(
+                branch_id=self.ids["branch_a"],
+                total_amount=Decimal("95.00"),
+                discount=Decimal("10.00"),
+                payment_method="cash",
+                created_at=datetime(2026, 6, 12, 9, 0),
+            ))
+            db.session.commit()
+
+        response = self.client_for("manager").get(
+            f"/branch-reports?branch_id={self.ids['branch_a']}"
+            "&month=2026-06&download=excel"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.mimetype,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        self.assertEqual(
+            response.headers["Content-Disposition"],
+            f'attachment; filename=branch-report-{self.ids["branch_a"]}-2026-06.xlsx',
+        )
+        workbook = load_workbook(BytesIO(response.data), data_only=True)
+        sheet = workbook["Monthly Report"]
+        self.assertEqual(sheet["A1"].value, "Alpha Analytics")
+        self.assertEqual(sheet["A2"].value, datetime(2026, 6, 1))
+        self.assertEqual(
+            sheet["A3"].value,
+            "Для прошлого месяца применена текущая дневная цель филиала.",
+        )
+        self.assertEqual(
+            [sheet.cell(row=5, column=column).value for column in range(1, 6)],
+            ["Date", "Target", "Actual", "Difference", "Completion %"],
+        )
+
+        june_10_row = 5 + 10
+        self.assertEqual(sheet.cell(row=june_10_row, column=1).value, datetime(2026, 6, 10))
+        self.assertEqual(sheet.cell(row=june_10_row, column=3).value, 90)
+        june_12_row = 5 + 12
+        self.assertEqual(sheet.cell(row=june_12_row, column=3).value, 85)
+        self.assertEqual(sheet.cell(row=june_12_row, column=5).value, 0.85)
+        self.assertEqual(sheet.cell(row=june_12_row, column=5).number_format, "0.00%")
+        self.assertEqual(sheet.cell(row=5 + 11, column=3).value, 80)
+
+        totals_row = 5 + 30 + 2
+        self.assertEqual(sheet.cell(row=totals_row, column=1).value, "Monthly Total")
+        self.assertEqual(sheet.cell(row=totals_row, column=2).value, 3000)
+        self.assertEqual(sheet.cell(row=totals_row, column=3).value, 255)
+        self.assertEqual(sheet.cell(row=totals_row, column=5).value, 255 / 3000)
+        self.assertEqual(sheet.cell(row=totals_row, column=5).number_format, "0.00%")
+
+    def test_monthly_report_excel_keeps_zero_visible_and_future_cells_blank(self):
+        current_month = date.today().strftime("%Y-%m")
+        response = self.client_for("admin").get(
+            f"/branch-reports?branch_id={self.ids['branch_a']}"
+            f"&month={current_month}&download=excel"
+        )
+        workbook = load_workbook(BytesIO(response.data), data_only=True)
+        sheet = workbook["Monthly Report"]
+
+        self.assertEqual(response.status_code, 200)
+        first_day_row = 6
+        self.assertEqual(sheet.cell(row=first_day_row, column=3).value, 0)
+        self.assertEqual(sheet.cell(row=first_day_row, column=2).value, 15000)
+        if date.today().day < 31:
+            future_row = 5 + date.today().day + 1
+            self.assertIsNone(sheet.cell(row=future_row, column=3).value)
+            self.assertIsNone(sheet.cell(row=future_row, column=4).value)
+            self.assertIsNone(sheet.cell(row=future_row, column=5).value)
+
+    def test_monthly_report_excel_rejects_invalid_filters(self):
+        client = self.client_for("admin")
+        invalid_month = client.get(
+            f"/branch-reports?branch_id={self.ids['branch_a']}"
+            "&month=2026-13&download=excel"
+        )
+        self.assertEqual(invalid_month.status_code, 400)
+        self.assertIn("ГГГГ-ММ", invalid_month.get_data(as_text=True))
+
+        invalid_branch = client.get(
+            "/branch-reports?branch_id=999999&month=2026-06&download=excel"
+        )
+        self.assertEqual(invalid_branch.status_code, 400)
+        self.assertIn("Выбранный филиал не найден", invalid_branch.get_data(as_text=True))
+
+    def test_employee_cannot_download_another_branch_excel_report(self):
+        response = self.client_for("employee").get(
+            f"/branch-reports?branch_id={self.ids['branch_b']}"
+            "&month=2026-06&download=excel"
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_monthly_report_handles_no_available_branches(self):
+        with self.app.app_context():
+            employee_user = db.session.get(User, self.ids["employee"])
+            employee_user.employee_id = None
+            db.session.commit()
+            db.session.query(Sale).delete()
+            db.session.query(Employee).delete()
+            db.session.query(BranchSalesTarget).delete()
+            db.session.query(Branch).delete()
+            db.session.commit()
+
+        response = self.client_for("manager").get("/branch-reports")
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Нет доступных филиалов для отчёта.", html)
+
     def test_navigation_contains_russian_entry(self):
         response = self.client_for("admin").get("/branch-analytics")
         self.assertIn("Аналитика филиалов", response.get_data(as_text=True))
+        self.assertIn("Месячный отчёт по филиалу", response.get_data(as_text=True))
 
 
 if __name__ == "__main__":

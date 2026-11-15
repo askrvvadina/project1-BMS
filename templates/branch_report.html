@@ -1,0 +1,208 @@
+{% extends "base.html" %}
+
+{% block title %}Месячный отчёт по филиалу{% endblock %}
+{% block page_title %}Месячный отчёт по филиалу{% endblock %}
+
+{% block content %}
+<a
+    class="secondary-btn branch-report-back"
+    href="{{ url_for(
+        'analytics',
+        start_date=request.args.get('analytics_start_date') or none,
+        end_date=request.args.get('analytics_end_date') or none
+    ) }}"
+>← Back to Analytics</a>
+
+<section class="panel-card dashboard-filter-card" aria-label="Фильтры месячного отчёта">
+    <form method="get" action="{{ url_for('branch_sales_report') }}" class="dashboard-filter-form branch-report-filter-form">
+        <div class="dashboard-filter-field">
+            <label for="branchReportBranch">Филиал</label>
+            <select id="branchReportBranch" name="branch_id" {% if not branches %}disabled{% endif %}>
+                <option value="all" {% if selected_branch_id == 'all' %}selected{% endif %}>Все доступные филиалы</option>
+                {% for branch in branches %}
+                <option value="{{ branch.id }}" {% if branch.id|string == selected_branch_id|string %}selected{% endif %}>{{ branch.name }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="dashboard-filter-field">
+            <label for="branchReportMonth">Месяц</label>
+            <input id="branchReportMonth" type="month" name="month" value="{{ selected_month }}" required>
+        </div>
+        <div class="dashboard-filter-field">
+            <label for="branchReportStartDate">Start Date</label>
+            <input id="branchReportStartDate" type="date" name="start_date" value="{{ selected_start_date|default('', true) }}">
+        </div>
+        <div class="dashboard-filter-field">
+            <label for="branchReportEndDate">End Date</label>
+            <input id="branchReportEndDate" type="date" name="end_date" value="{{ selected_end_date|default('', true) }}">
+        </div>
+        <div class="dashboard-filter-actions">
+            <button class="primary-btn" type="submit" {% if not branches %}disabled{% endif %}>Показать отчёт</button>
+            <a class="secondary-btn" href="{{ url_for('branch_sales_report') }}">Текущий месяц</a>
+        </div>
+    </form>
+    <p class="dashboard-chart-empty">Если заполнены обе даты, они задают включительный период вместо выбранного месяца. Максимальная длина — 366 дней.</p>
+</section>
+
+{% if error %}
+<section class="panel-card" role="alert">
+    <p>{{ error }}</p>
+</section>
+{% endif %}
+
+{% if comparison_report %}
+{% if comparison_report.is_custom_period %}
+{% set comparison_excel_filename = 'branch-report-comparison-' ~ comparison_report.period_start.isoformat() ~ '-' ~ comparison_report.period_end.isoformat() ~ '.xlsx' %}
+{% set comparison_excel_url = url_for('branch_sales_report', branch_id='all', month=selected_month, start_date=comparison_report.period_start.isoformat(), end_date=comparison_report.period_end.isoformat(), download='excel') %}
+{% else %}
+{% set comparison_excel_filename = 'branch-report-comparison-' ~ selected_month ~ '.xlsx' %}
+{% set comparison_excel_url = url_for('branch_sales_report', branch_id='all', month=selected_month, download='excel') %}
+{% endif %}
+<section class="panel-card branch-report-card">
+    <div class="panel-header">
+        <div>
+            <h3>Сравнение филиалов — {% if comparison_report.is_custom_period %}{{ comparison_report.period_start.isoformat() }} — {{ comparison_report.period_end.isoformat() }}{% else %}{{ '%02d'|format(comparison_report.month) }}/{{ comparison_report.year }}{% endif %}</h3>
+            {% if comparison_report.period_end < today %}
+            <p class="dashboard-chart-empty">{% if comparison_report.is_custom_period %}Для выбранного периода применена текущая дневная цель каждого филиала.{% else %}Для прошлого месяца применена текущая дневная цель каждого филиала.{% endif %}</p>
+            {% endif %}
+        </div>
+        <div class="branch-report-actions">
+            <a class="primary-btn branch-report-download" href="{{ comparison_excel_url }}" download="{{ comparison_excel_filename }}">Download Excel</a>
+            <button
+                class="secondary-btn"
+                id="shareBranchReportExcel"
+                type="button"
+                data-export-url="{{ comparison_excel_url }}"
+                data-filename="{{ comparison_excel_filename }}"
+                data-preparing-message="Подготавливается файл Excel для отправки…"
+                disabled
+            >Share Excel</button>
+        </div>
+    </div>
+    <p id="branchReportShareStatus" role="status" aria-live="polite"></p>
+    <section class="branch-report-share-fallback" id="branchReportShareFallback" hidden>
+        <a class="secondary-btn" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web</a>
+    </section>
+    <div class="table-wrap">
+        <table class="data-table dashboard-product-table">
+            <thead>
+                <tr>
+                    <th>Branch</th>
+                    <th>{% if comparison_report.is_custom_period %}Period Target{% else %}Monthly Target{% endif %}</th>
+                    <th>{% if comparison_report.is_custom_period %}Period Actual{% else %}Monthly Actual{% endif %}</th>
+                    <th>Difference</th>
+                    <th>Completion %</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in comparison_report.branch_rows %}
+                <tr>
+                    <td>{{ row.branch_name }}</td>
+                    <td>{{ '%.2f'|format(row.target) }}</td>
+                    <td>{{ '%.2f'|format(row.actual) }}</td>
+                    <td>{{ '%.2f'|format(row.difference) }}</td>
+                    <td>{{ '—' if row.completion_percentage is none else ('%.2f'|format(row.completion_percentage)) }}</td>
+                </tr>
+                {% endfor %}
+                <tr>
+                    <th>{{ comparison_report.total_label }}</th>
+                    <th>{{ '%.2f'|format(comparison_report.network_totals.target) }}</th>
+                    <th>{{ '%.2f'|format(comparison_report.network_totals.actual) }}</th>
+                    <th>{{ '%.2f'|format(comparison_report.network_totals.difference) }}</th>
+                    <th>{{ '—' if comparison_report.network_totals.completion_percentage is none else ('%.2f'|format(comparison_report.network_totals.completion_percentage)) }}</th>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endif %}
+
+{% if report %}
+{% if report.is_custom_period %}
+{% set excel_filename = 'branch-report-' ~ report.branch.id ~ '-' ~ report.period_start.isoformat() ~ '-' ~ report.period_end.isoformat() ~ '.xlsx' %}
+{% set excel_url = url_for('branch_sales_report', branch_id=report.branch.id, month=selected_month, start_date=report.period_start.isoformat(), end_date=report.period_end.isoformat(), download='excel') %}
+{% else %}
+{% set excel_filename = 'branch-report-' ~ selected_branch_id ~ '-' ~ selected_month ~ '.xlsx' %}
+{% set excel_url = url_for('branch_sales_report', branch_id=selected_branch_id, month=selected_month, download='excel') %}
+{% endif %}
+<section class="panel-card branch-report-card">
+    <div class="panel-header">
+        <div>
+            <h3>{{ report.branch.name }} — {% if report.is_custom_period %}{{ report.period_start.isoformat() }} — {{ report.period_end.isoformat() }}{% else %}{{ '%02d'|format(report.month) }}/{{ report.year }}{% endif %}</h3>
+            {% if report.period_end < today %}
+            <p class="dashboard-chart-empty">{% if report.is_custom_period %}Для выбранного периода применена текущая дневная цель филиала.{% else %}Для прошлого месяца применена текущая дневная цель филиала.{% endif %}</p>
+            {% endif %}
+        </div>
+        <div class="branch-report-actions">
+            <a class="primary-btn branch-report-download" href="{{ excel_url }}" download="{{ excel_filename }}">Download Excel</a>
+            <button
+                class="secondary-btn"
+                id="shareBranchReportExcel"
+                type="button"
+                data-export-url="{{ excel_url }}"
+                data-filename="{{ excel_filename }}"
+                data-preparing-message="Подготавливается файл Excel для отправки…"
+                disabled
+            >Share Excel</button>
+        </div>
+    </div>
+    <p id="branchReportShareStatus" role="status" aria-live="polite"></p>
+    <section class="branch-report-share-fallback" id="branchReportShareFallback" hidden>
+        <a class="secondary-btn" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web</a>
+    </section>
+    <div class="table-wrap">
+        <table class="data-table dashboard-product-table">
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Target</th>
+                    <th>Actual</th>
+                    <th>Difference</th>
+                    <th>Completion %</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in report.daily_rows %}
+                <tr>
+                    <td>{{ row.date.isoformat() }}</td>
+                    <td>{{ '%.2f'|format(row.target) }}</td>
+                    <td>{{ '—' if row.actual is none else ('%.2f'|format(row.actual)) }}</td>
+                    <td>{{ '—' if row.difference is none else ('%.2f'|format(row.difference)) }}</td>
+                    <td>{{ '—' if row.completion_percentage is none else ('%.2f'|format(row.completion_percentage)) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="panel-card branch-report-totals">
+    <div class="panel-header"><h3>{% if report.is_custom_period %}Итоги периода{% else %}Итоги месяца{% endif %}</h3></div>
+    <div class="table-wrap">
+        <table class="data-table dashboard-product-table">
+            <thead>
+                <tr>
+                    <th>{% if report.is_custom_period %}Period Target{% else %}Target{% endif %}</th>
+                    <th>{% if report.is_custom_period %}Period Actual{% else %}Actual{% endif %}</th>
+                    <th>Difference</th>
+                    <th>Completion %</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>{{ '%.2f'|format(report.monthly_totals.target) }}</td>
+                    <td>{{ '%.2f'|format(report.monthly_totals.actual) }}</td>
+                    <td>{{ '%.2f'|format(report.monthly_totals.difference) }}</td>
+                    <td>{{ '—' if report.monthly_totals.completion_percentage is none else ('%.2f'|format(report.monthly_totals.completion_percentage)) }}</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+{% elif not error and not branches %}
+<section class="panel-card">
+    <div class="empty-state-box"><p>Нет доступных филиалов для отчёта.</p></div>
+</section>
+{% endif %}
+<script src="{{ url_for('static', filename='js/branch_report.js') }}" defer></script>
+{% endblock %}
