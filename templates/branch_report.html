@@ -68,21 +68,10 @@
         </div>
         <div class="branch-report-actions">
             <a class="primary-btn branch-report-download" href="{{ comparison_excel_url }}" download="{{ comparison_excel_filename }}">Download Excel</a>
-            <button
-                class="secondary-btn"
-                id="shareBranchReportExcel"
-                type="button"
-                data-export-url="{{ comparison_excel_url }}"
-                data-filename="{{ comparison_excel_filename }}"
-                data-preparing-message="Подготавливается файл Excel для отправки…"
-                disabled
-            >Share Excel</button>
+            <a class="secondary-btn branch-report-whatsapp" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer" aria-describedby="branch-report-whatsapp-hint">Открыть WhatsApp Web</a>
         </div>
     </div>
-    <p id="branchReportShareStatus" role="status" aria-live="polite"></p>
-    <section class="branch-report-share-fallback" id="branchReportShareFallback" hidden>
-        <a class="secondary-btn" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web</a>
-    </section>
+    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp. При необходимости скачайте файл кнопкой Download Excel.</p>
     <div class="table-wrap">
         <table class="data-table dashboard-product-table">
             <thead>
@@ -135,21 +124,10 @@
         </div>
         <div class="branch-report-actions">
             <a class="primary-btn branch-report-download" href="{{ excel_url }}" download="{{ excel_filename }}">Download Excel</a>
-            <button
-                class="secondary-btn"
-                id="shareBranchReportExcel"
-                type="button"
-                data-export-url="{{ excel_url }}"
-                data-filename="{{ excel_filename }}"
-                data-preparing-message="Подготавливается файл Excel для отправки…"
-                disabled
-            >Share Excel</button>
+            <a class="secondary-btn branch-report-whatsapp" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer" aria-describedby="branch-report-whatsapp-hint">Открыть WhatsApp Web</a>
         </div>
     </div>
-    <p id="branchReportShareStatus" role="status" aria-live="polite"></p>
-    <section class="branch-report-share-fallback" id="branchReportShareFallback" hidden>
-        <a class="secondary-btn" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web</a>
-    </section>
+    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp. При необходимости скачайте файл кнопкой Download Excel.</p>
     <div class="table-wrap">
         <table class="data-table dashboard-product-table">
             <thead>
@@ -204,5 +182,7 @@
     <div class="empty-state-box"><p>Нет доступных филиалов для отчёта.</p></div>
 </section>
 {% endif %}
+{% if comparison_report or report %}
 <script src="{{ url_for('static', filename='js/branch_report.js') }}" defer></script>
+{% endif %}
 {% endblock %}

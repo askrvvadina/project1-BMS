@@ -205,14 +205,15 @@ class BranchAnalyticsPageTests(unittest.TestCase):
             f'download="branch-report-{self.ids["branch_b"]}-2026-06.xlsx"',
             html,
         )
+        self.assertEqual(html.count(">Download Excel</a>"), 1)
+        self.assertEqual(html.count(">Открыть WhatsApp Web</a>"), 1)
         self.assertIn(
-            f'data-export-url="/branch-reports?branch_id={self.ids["branch_b"]}'
-            '&amp;month=2026-06&amp;download=excel"',
+            'href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer"',
             html,
         )
-        self.assertIn("Share Excel", html)
+        self.assertNotIn("Share Excel", html)
 
-    def test_report_has_one_download_and_share_control_and_preserves_analytics_filters(self):
+    def test_report_has_expected_actions_and_preserves_analytics_filters(self):
         requests = (
             f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
             "&analytics_start_date=2026-06-01&analytics_end_date=2026-06-15",
@@ -225,15 +226,20 @@ class BranchAnalyticsPageTests(unittest.TestCase):
                 html = response.get_data(as_text=True)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(html.count(">Download Excel</a>"), 1)
-                self.assertEqual(html.count(">Share Excel</button>"), 1)
-                self.assertNotIn("branch-report-fallback-download", html)
-                self.assertEqual(html.count('id="branchReportShareFallback"'), 1)
-                self.assertIn('id="branchReportShareFallback" hidden', html)
+                self.assertEqual(html.count(">Открыть WhatsApp Web</a>"), 1)
+                self.assertNotIn("Share Excel", html)
+                self.assertNotIn("branchReportShare", html)
+                self.assertEqual(html.count('src="/static/js/branch_report.js" defer'), 1)
+                self.assertEqual(html.count('aria-describedby="branch-report-whatsapp-hint"'), 1)
+                self.assertIn("Прикрепите скачанный Excel-файл вручную", html)
                 self.assertIn(
                     'href="/branch-analytics?start_date=2026-06-01&amp;end_date=2026-06-15"',
                     html,
                 )
-                self.assertIn('href="https://web.whatsapp.com/"', html)
+                self.assertIn(
+                    'href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer"',
+                    html,
+                )
 
     def test_analytics_report_link_carries_safe_date_filter_parameters(self):
         response = self.client_for("manager").get(
@@ -335,7 +341,8 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         self.assertIn("start_date=2026-06-10", html)
         self.assertIn("end_date=2026-06-11", html)
         self.assertIn('href="https://web.whatsapp.com/"', html)
-        self.assertIn('id="branchReportShareFallback"', html)
+        self.assertIn('target="_blank" rel="noopener noreferrer"', html)
+        self.assertEqual(html.count(">Открыть WhatsApp Web</a>"), 1)
         self.assertIn('id="branchReportStartDate"', html)
         self.assertIn('id="branchReportEndDate"', html)
 
@@ -381,12 +388,9 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         page_html = page.get_data(as_text=True)
         self.assertEqual(page.status_code, 200)
         self.assertIn(
-            'data-export-url="/branch-reports?branch_id=all&amp;month=2026-06'
-            '&amp;start_date=2026-06-10&amp;end_date=2026-06-11&amp;download=excel"',
-            page_html,
-        )
-        self.assertIn(
-            'data-filename="branch-report-comparison-2026-06-10-2026-06-11.xlsx"',
+            'href="/branch-reports?branch_id=all&amp;month=2026-06'
+            '&amp;start_date=2026-06-10&amp;end_date=2026-06-11&amp;download=excel" '
+            'download="branch-report-comparison-2026-06-10-2026-06-11.xlsx"',
             page_html,
         )
 
