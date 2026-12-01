@@ -169,6 +169,12 @@ button {
     color: rgba(255, 255, 255, 0.8);
 }
 
+.sidebar-footer button.footer-item {
+    width: 100%;
+    border: 0;
+    text-align: left;
+}
+
 .main-panel {
     flex: 1;
     display: flex;
@@ -2227,6 +2233,12 @@ textarea,
 .notification-card.read .notification-state {
     background: #eef1f2;
     color: #586974;
+}
+
+.notification-lifecycle {
+    color: var(--color-text-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
 }
 
 .notification-heading time {

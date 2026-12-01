@@ -167,7 +167,7 @@ def register_ai_assistant(app):
         branch_id = assigned_ai_branch(actor)
         if branch_id is not None and db.session.get(Branch, branch_id) is None:
             raise PermissionError("The assigned branch is unavailable.")
-        return actor.id, actor.role.lower(), branch_id
+        return actor.id, actor.role.lower(), branch_id, actor.session_version
 
     def read_history(token, scope):
         with chat_lock:
@@ -223,6 +223,8 @@ def register_ai_assistant(app):
         actor = db.session.get(User, session["user_id"])
         try:
             scope = authorization_scope(actor)
+            if scope[-1] != session.get("staff_session_version"):
+                raise PermissionError("The staff session was revoked.")
         except PermissionError:
             with chat_lock:
                 chats.pop(token, None)

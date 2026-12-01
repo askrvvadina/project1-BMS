@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 from google.genai import errors, types
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.ai_context import build_ai_context
 from app.models import Branch, BranchInventory, Category, Employee, Expense, ExpenseCategory, Product, Sale, User
 
@@ -88,9 +89,7 @@ class AiAssistantTests(unittest.TestCase):
 
     def login_as(self, name, role=None):
         user_id, stored_role = self.users[name]
-        with self.client.session_transaction() as session:
-            session.clear()
-            session.update(user_id=user_id, role=role or stored_role)
+        set_staff_session(self.app, self.client, user_id, role=role or stored_role, send_staff_token=False)
 
     def open_chat(self, name):
         self.login_as(name)
@@ -98,7 +97,12 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("AI Бизнес-ассистент", page.get_data(as_text=True))
         self.assertEqual(page.headers["Cache-Control"], "no-store")
-        return re.search(r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True))[1]
+        return self.ai_form_token(page)
+
+    @staticmethod
+    def ai_form_token(page):
+        form = page.get_data(as_text=True).split('id="ai-question-form"', 1)[1]
+        return re.search(r'name="csrf_token" value="([^"]+)"', form)[1]
 
     def ask(self, token, question="Сравни продажи.", **extra):
         return self.client.post(
@@ -154,12 +158,12 @@ class AiAssistantTests(unittest.TestCase):
 
     def test_unauthorized_requests_never_reach_gemini(self):
         self.assertEqual(self.client.get("/ai-assistant").status_code, 302)
-        self.assertEqual(self.ask("invalid").status_code, 302)
+        self.assertEqual(self.ask("invalid").status_code, 401)
         for name, session_role in [("employee", None), ("employee", "admin"), ("inactive", None)]:
             with self.subTest(name=name, session_role=session_role):
                 self.login_as(name, session_role)
-                self.assertEqual(self.client.get("/ai-assistant").status_code, 403)
-                self.assertEqual(self.ask("invalid").status_code, 403)
+                self.assertEqual(self.client.get("/ai-assistant").status_code, 302 if name == "inactive" else 403)
+                self.assertEqual(self.ask("invalid").status_code, 401 if name == "inactive" else 403)
         self.login_as("employee")
         self.assertNotIn('href="/ai-assistant"', self.client.get("/ai-assistant").get_data(as_text=True))
         self.create_client.assert_not_called()
@@ -631,7 +635,28 @@ class AiAssistantTests(unittest.TestCase):
         self.assertNotIn("history", self.gemini_prompt())
         with self.client.session_transaction() as login:
             login.update(user_id=self.users["admin"][0], role="admin")
-        self.assertEqual(self.ask(new_token, "А почему?").status_code, 200)
+        self.assertEqual(self.ask(new_token, "А почему?").status_code, 401)
+        admin_token = self.open_chat("admin")
+        self.assertEqual(self.ask(admin_token, "А почему?").status_code, 200)
+        self.assertNotIn("history", self.gemini_prompt())
+
+    def test_role_demotion_and_restoration_do_not_reopen_the_previous_ai_conversation(self):
+        token = self.open_chat("manager")
+        self.assertEqual(self.ask(token, "Покажи продажи.").status_code, 200)
+        with self.app.app_context():
+            manager = db.session.get(User, self.users["manager"][0])
+            manager.role = "employee"
+            db.session.commit()
+        self.assertEqual(self.ask(token).status_code, 403)
+        with self.app.app_context():
+            manager = db.session.get(User, self.users["manager"][0])
+            manager.role = "manager"
+            db.session.commit()
+        page = self.client.get("/ai-assistant")
+        self.assertEqual(page.status_code, 200)
+        updated_token = self.ai_form_token(page)
+        self.assertNotEqual(token, updated_token)
+        self.assertEqual(self.ask(updated_token, "А почему?").status_code, 200)
         self.assertNotIn("history", self.gemini_prompt())
 
     def test_history_is_bounded_and_expires(self):

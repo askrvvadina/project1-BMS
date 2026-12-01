@@ -12,6 +12,8 @@
         </div>
         {% if notifications %}
         <form method="POST" action="{{ url_for('notifications_mark_all_read') }}">
+            {% include "_staff_csrf.html" %}
+            <input type="hidden" name="page" value="{{ page }}">
             <button class="secondary-btn" type="submit">Отметить все как прочитанные</button>
         </form>
         {% endif %}
@@ -24,12 +26,20 @@
             <div class="notification-content">
                 <div class="notification-heading">
                     <span class="notification-state">{{ 'Не прочитано' if not notification.is_read else 'Прочитано' }}</span>
+                    <span class="notification-lifecycle">
+                        {% if not notification.event_key %}Статус не подтверждён
+                        {% elif notification.resolved_at %}Устранено
+                        {% else %}Активно{% endif %}
+                    </span>
                     <time datetime="{{ notification.created_at.isoformat() }}">
                         {{ notification.created_at.strftime('%d.%m.%Y, %H:%M') }}
                     </time>
                 </div>
-                {% set localized_message = notification.message
-                    |replace('Resolved: ', 'Устранено: ')
+                {% set message = notification.message %}
+                {% if message.startswith('Resolved: Low stock alert [') %}
+                {% set message = message[10:] %}
+                {% endif %}
+                {% set localized_message = message
                     |replace('Low stock alert [BranchInventory #', 'Предупреждение о низком остатке (позиция склада №')
                     |replace('Low stock alert [Product #', 'Предупреждение о низком остатке (товар №')
                     |replace(']: Product: ', '): Товар: ')
@@ -40,12 +50,25 @@
             </div>
             {% if not notification.is_read %}
             <form method="POST" action="{{ url_for('notification_mark_read', notification_id=notification.id) }}">
+                {% include "_staff_csrf.html" %}
+                <input type="hidden" name="page" value="{{ page }}">
                 <button class="text-btn notification-read-action" type="submit">Отметить как прочитанное</button>
             </form>
             {% endif %}
         </article>
         {% endfor %}
     </div>
+    {% if pages > 1 %}
+    <nav class="customer-pagination" aria-label="Страницы уведомлений">
+        {% if page > 1 %}
+        <a class="secondary-btn" href="{{ url_for('notifications', page=page - 1) }}">Назад</a>
+        {% endif %}
+        <span>Страница {{ page }} из {{ pages }}</span>
+        {% if page < pages %}
+        <a class="secondary-btn" href="{{ url_for('notifications', page=page + 1) }}">Далее</a>
+        {% endif %}
+    </nav>
+    {% endif %}
     {% else %}
     <div class="empty-state-box">
         <p>У вас пока нет уведомлений.</p>

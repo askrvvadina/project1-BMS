@@ -80,6 +80,7 @@
             </div>
             {% if can_edit_targets %}
             <form method="post" action="{{ url_for('update_branch_targets', branch_id=branch.branch_id) }}" class="branch-target-form">
+                {% include "_staff_csrf.html" %}
                 <label>Дневная цель <input type="number" min="0" step="0.01" name="daily_target" value="{{ branch.daily_target }}" required></label>
                 <button class="primary-btn" type="submit">Сохранить цели</button>
             </form>

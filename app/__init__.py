@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import click
 from flask import Flask, abort, current_app, flash, jsonify, make_response, redirect, render_template, request, send_file, session, url_for
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import and_, or_, text, update
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -42,6 +42,7 @@ from app.sales_targets import (
     calculate_branch_target_progress,
     update_branch_sales_targets,
 )
+from app.audit import add_audit, audit_page, audit_values, log_security_event
 
 
 def discover_local_ipv4():
@@ -70,16 +71,109 @@ def discover_local_ipv4():
     return None
 
 
-ALLOWED_ROLES = {"employee", "manager"}
+STAFF_ROLES = ("admin", "manager", "employee")
 MIN_PASSWORD_LENGTH = 8
+STAFF_IDENTIFIER_MAX_LENGTH = 254
+STAFF_PASSWORD_MAX_LENGTH = 1024
+STAFF_LOGIN_BODY_LIMIT = 16 * 1024
+STAFF_WRITE_BODY_LIMIT = 128 * 1024
+MAX_RECORD_ID = 2**63 - 1
+MAX_MONEY_AMOUNT = Decimal("99999999.99")
+MAX_CART_ITEMS = 100
+MAX_STOCK_QUANTITY = 1_000_000
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# The portal and AI Assistant validate their own tokens. Guest claim validation
+# uses its claim token without staff credentials, and staff registration is closed.
+STAFF_CSRF_EXCLUDED_ENDPOINTS = {
+    "ai_assistant", "customer_portal_register", "customer_portal_login",
+    "customer_portal_logout", "customer_portal_claim", "guest_loyalty_claim_validate", "register",
+}
+
+
+def parse_record_id(value):
+    record_id = int(value)
+    if not 1 <= record_id <= MAX_RECORD_ID:
+        raise ValueError("Record ID is out of range.")
+    return record_id
+
+
+def optional_record_id(value):
+    try:
+        return parse_record_id(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _production_secret_key():
+    key = os.environ.get("BMS_SECRET_KEY", "")
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    if (
+        len(key) < 32
+        or len(set(key.lower())) < 12
+        or not key.isprintable()
+        or any(char.isspace() for char in key)
+        or re.fullmatch(r"(.+?)\1+", key.lower())
+        or any(placeholder in normalized for placeholder in (
+            "changeme", "replaceme", "devsecret", "developmentsecret",
+            "defaultsecret", "examplesecret", "yoursecret", "yourkeyhere",
+            "0123456789", "abcdefghijklmnopqrstuvwxyz",
+        ))
+    ):
+        raise ValueError("BMS_SECRET_KEY must be set to a strong, randomly generated value in production.")
+    return key
+
+
+def _staff_session_matches(staff):
+    return (
+        staff is not None and staff.is_active and bool(staff.session_version)
+        and staff.session_version == session.get("staff_session_version")
+    )
+
+
+def _current_staff():
+    if "bms.staff" not in request.environ:
+        from app.models import User
+
+        request.environ["bms.staff"] = None
+        user_id = session.get("user_id")
+        if type(user_id) is int and 0 < user_id <= 0x7FFFFFFFFFFFFFFF and session.get("staff_session_version"):
+            # Keep authorization reads outside the ORM unit of work. Checkout
+            # opens its own transaction and rechecks the session under its lock.
+            with db.engine.connect() as connection:
+                staff = connection.execute(
+                    select(User.id, User.username, User.role, User.is_active, User.session_version)
+                    .where(User.id == user_id)
+                ).one_or_none()
+            if _staff_session_matches(staff):
+                request.environ["bms.staff"] = staff
+                role = (staff.role or "").lower()
+                if session.get("role") != role:
+                    session.pop("ai_csrf_token", None)
+                    session["role"] = role
+                if session.get("username") != staff.username:
+                    session["username"] = staff.username
+        if request.environ["bms.staff"] is None:
+            for key in (
+                "user_id", "role", "username", "staff_session_version",
+                "management_branch_id", "ai_csrf_token", "staff_csrf_token",
+            ):
+                session.pop(key, None)
+    return request.environ["bms.staff"]
+
+
+def _staff_login_required_response():
+    log_security_event("access_denied", "staff_session_required")
+    if request.is_json:
+        return jsonify(error="Войдите, чтобы продолжить."), 401
+    flash("Войдите, чтобы продолжить.", "error")
+    return redirect(url_for("login"))
 
 
 def login_required(view):
     @wraps(view)
     def wrapped_view(*args, **kwargs):
-        if not session.get("user_id"):
-            flash("Войдите, чтобы продолжить.", "error")
-            return redirect(url_for("login"))
+        if _current_staff() is None:
+            return _staff_login_required_response()
         return view(*args, **kwargs)
 
     return wrapped_view
@@ -91,12 +185,12 @@ def role_required(*allowed_roles):
     def decorator(view):
         @wraps(view)
         def wrapped_view(*args, **kwargs):
-            if not session.get("user_id"):
-                flash("Войдите, чтобы продолжить.", "error")
-                return redirect(url_for("login"))
-
-            user_role = (session.get("role") or "").lower()
-            if user_role not in allowed:
+            staff = _current_staff()
+            if staff is None:
+                return _staff_login_required_response()
+            if (staff.role or "").lower() not in allowed:
+                if request.is_json:
+                    return jsonify(error="Недостаточно прав доступа."), 403
                 return render_template("403.html", requested_path=request.path), 403
             return view(*args, **kwargs)
 
@@ -108,12 +202,13 @@ def role_required(*allowed_roles):
 def create_app(config=None):
     app = Flask(__name__, template_folder="../templates", static_folder="../static")
 
-    app.config["SECRET_KEY"] = os.environ.get("BMS_SECRET_KEY", "dev-secret-key-change-me")
+    app.config["SECRET_KEY"] = os.environ.get("BMS_SECRET_KEY")
     app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
         "BMS_DATABASE_URI",
         "sqlite:///bms.db",
     )
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"hide_parameters": True}
     app.config["PUBLIC_BASE_URL"] = os.environ.get("BMS_PUBLIC_BASE_URL")
     app.config["ENVIRONMENT"] = os.environ.get("BMS_ENV", "development").strip().lower()
     app.config["LOYALTY_CLAIM_TTL_DAYS"] = int(
@@ -123,12 +218,16 @@ def create_app(config=None):
     app.config["LOYALTY_CLAIM_RATE_WINDOW"] = 60
     app.config["CUSTOMER_AUTH_RATE_LIMIT"] = 5
     app.config["CUSTOMER_AUTH_RATE_WINDOW"] = 900
+    app.config["STAFF_AUTH_RATE_LIMIT"] = 5
+    app.config["STAFF_AUTH_IP_RATE_LIMIT"] = 30
+    app.config["STAFF_AUTH_RATE_WINDOW"] = 900
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=14)
 
     if config is not None:
         app.config.update(config)
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {**app.config["SQLALCHEMY_ENGINE_OPTIONS"], "hide_parameters": True}
 
     public_base_url = app.config["PUBLIC_BASE_URL"]
     if public_base_url:
@@ -167,6 +266,10 @@ def create_app(config=None):
 
     if app.config["ENVIRONMENT"] == "production" and not app.config["PUBLIC_BASE_URL"]:
         raise ValueError("PUBLIC_BASE_URL must be configured in production.")
+    if app.config["ENVIRONMENT"] == "production":
+        app.config["SECRET_KEY"] = _production_secret_key()
+    elif not app.config["SECRET_KEY"]:
+        app.config["SECRET_KEY"] = secrets.token_urlsafe(48)
 
     if config is None or "SESSION_COOKIE_SECURE" not in config:
         secure_cookie_setting = os.environ.get("BMS_SESSION_COOKIE_SECURE")
@@ -198,6 +301,9 @@ def create_app(config=None):
         "LOYALTY_CLAIM_RATE_WINDOW",
         "CUSTOMER_AUTH_RATE_LIMIT",
         "CUSTOMER_AUTH_RATE_WINDOW",
+        "STAFF_AUTH_RATE_LIMIT",
+        "STAFF_AUTH_IP_RATE_LIMIT",
+        "STAFF_AUTH_RATE_WINDOW",
     ):
         if type(app.config[setting]) is not int or app.config[setting] < 1:
             raise ValueError(f"{setting} must be a positive integer.")
@@ -208,43 +314,122 @@ def create_app(config=None):
     def forbidden(error):
         return render_template("403.html", requested_path=request.path), 403
 
+    @app.errorhandler(413)
+    def request_too_large(error):
+        if request.is_json:
+            return jsonify(error="Запрос слишком большой."), 413
+        return error
+
+    @app.after_request
+    def log_staff_access_denials(response):
+        endpoint = request.endpoint or ""
+        if response.status_code == 403 and endpoint and endpoint != "static" and not endpoint.startswith(
+            ("customer_portal_", "guest_loyalty_claim_"),
+        ):
+            log_security_event("access_denied", "forbidden", request.environ.get("bms.staff"))
+        return response
+
+    def staff_csrf_token():
+        token = session.get("staff_csrf_token")
+        if not isinstance(token, str):
+            token = secrets.token_urlsafe(32)
+            session["staff_csrf_token"] = token
+        return token
+
+    @app.context_processor
+    def staff_csrf_template_context():
+        return {"staff_csrf_token": staff_csrf_token}
+
+    @app.before_request
+    def protect_staff_writes():
+        endpoint = request.endpoint
+        if any(type(value) is int and not 1 <= value <= MAX_RECORD_ID for value in (request.view_args or {}).values()):
+            abort(404)
+        if request.method not in UNSAFE_METHODS or endpoint is None:
+            return None
+
+        auth_form = endpoint in {"login", "customer_portal_login", "customer_portal_register"}
+        limit = STAFF_LOGIN_BODY_LIMIT if auth_form else STAFF_WRITE_BODY_LIMIT
+        request.max_content_length = limit
+        if request.content_length is not None and request.content_length > limit:
+            abort(413)
+        if endpoint in STAFF_CSRF_EXCLUDED_ENDPOINTS:
+            return None
+        if endpoint != "login" and _current_staff() is None:
+            return _staff_login_required_response()
+
+        expected = session.get("staff_csrf_token")
+        submitted = request.headers.get("X-CSRF-Token")
+        if submitted is None and not request.is_json:
+            submitted = request.form.get("csrf_token")
+        if isinstance(expected, str) and expected and isinstance(submitted, str) and hmac.compare_digest(
+            expected.encode(), submitted.encode(),
+        ):
+            return None
+
+        message = "Не удалось подтвердить запрос. Обновите страницу и попробуйте снова."
+        if request.is_json:
+            return jsonify(error=message), 403
+        return render_template("403.html", csrf_error=message), 403
+
     from app import models
+    from app.notifications import resolve_low_stock_notifications, sync_low_stock_notifications, visible_notifications
     from app.ai_assistant import register_ai_assistant
+
+    def audit(action, object_type, obj, **details):
+        add_audit(_current_staff(), action, object_type, obj.id, **details)
 
     register_ai_assistant(app)
 
-    dummy_customer_password_hash = generate_password_hash(
+    dummy_auth_password_hash = generate_password_hash(
         secrets.token_urlsafe(32)
     )
     claim_rate_buckets = {}
     claim_rate_lock = threading.Lock()
     customer_auth_rate_buckets = {}
     customer_auth_rate_lock = threading.Lock()
+    staff_auth_rate_buckets = {}
+    staff_auth_rate_lock = threading.Lock()
 
     class PortalClaimError(ValueError):
         pass
 
-    def customer_auth_rate_limited(scope, value):
+    def auth_rate_limited(buckets, lock, scope, value, limit, window):
         now = time.monotonic()
         key = hashlib.sha256(
             f"{request.remote_addr or 'unknown'}:{scope}:{value}".encode("utf-8")
         ).hexdigest()
-        window = app.config["CUSTOMER_AUTH_RATE_WINDOW"]
-        with customer_auth_rate_lock:
-            if key not in customer_auth_rate_buckets and len(customer_auth_rate_buckets) >= 10000:
+        with lock:
+            if key not in buckets and len(buckets) >= 10000:
                 stale_before = now - window
-                for old_key, (started_at, _) in tuple(customer_auth_rate_buckets.items()):
+                for old_key, (started_at, _) in tuple(buckets.items()):
                     if started_at < stale_before:
-                        del customer_auth_rate_buckets[old_key]
-                if len(customer_auth_rate_buckets) >= 10000:
+                        del buckets[old_key]
+                if len(buckets) >= 10000:
                     return True
-            started_at, attempts = customer_auth_rate_buckets.get(key, (now, 0))
+            started_at, attempts = buckets.get(key, (now, 0))
             if now - started_at >= window:
                 started_at, attempts = now, 0
-            if attempts >= app.config["CUSTOMER_AUTH_RATE_LIMIT"]:
+            if attempts >= limit:
                 return True
-            customer_auth_rate_buckets[key] = (started_at, attempts + 1)
+            buckets[key] = (started_at, attempts + 1)
         return False
+
+    def customer_auth_rate_limited(scope, value):
+        return auth_rate_limited(
+            customer_auth_rate_buckets, customer_auth_rate_lock, scope, value,
+            app.config["CUSTOMER_AUTH_RATE_LIMIT"], app.config["CUSTOMER_AUTH_RATE_WINDOW"],
+        )
+
+    def staff_auth_rate_limited(identifier):
+        window = app.config["STAFF_AUTH_RATE_WINDOW"]
+        return auth_rate_limited(
+            staff_auth_rate_buckets, staff_auth_rate_lock, "ip", "",
+            app.config["STAFF_AUTH_IP_RATE_LIMIT"], window,
+        ) or auth_rate_limited(
+            staff_auth_rate_buckets, staff_auth_rate_lock, "login", identifier,
+            app.config["STAFF_AUTH_RATE_LIMIT"], window,
+        )
 
     def normalize_customer_phone(value):
         if not isinstance(value, str) or len(value) > 30:
@@ -276,7 +461,7 @@ def create_app(config=None):
         return (
             isinstance(expected, str)
             and isinstance(submitted, str)
-            and hmac.compare_digest(expected, submitted)
+            and hmac.compare_digest(expected.encode(), submitted.encode())
         )
 
     def customer_login_required(view):
@@ -357,7 +542,7 @@ def create_app(config=None):
 
         if has_explicit_branch:
             try:
-                parsed_branch_id = int(str(explicit_branch_id).strip())
+                parsed_branch_id = parse_record_id(str(explicit_branch_id).strip())
             except ValueError:
                 parsed_branch_id = -1
 
@@ -374,7 +559,7 @@ def create_app(config=None):
         stored_branch_id = session.get("management_branch_id")
         if stored_branch_id is not None:
             try:
-                parsed_stored_branch_id = int(stored_branch_id)
+                parsed_stored_branch_id = parse_record_id(stored_branch_id)
             except (TypeError, ValueError):
                 parsed_stored_branch_id = -1
 
@@ -389,70 +574,10 @@ def create_app(config=None):
 
         return (branches[0] if branches else None), invalid_explicit_branch
 
-    def sync_low_stock_notifications(branch_inventory):
-        product = branch_inventory.product
-        notification_prefix = (
-            f"Low stock alert [BranchInventory #{branch_inventory.id}]:"
-        )
-        notifications = models.Notification.query.filter(
-            models.Notification.message.startswith(notification_prefix),
-        ).all()
-
-        legacy_prefix = f"Low stock alert [Product #{product.id}]:"
-        legacy_notifications = models.Notification.query.filter(
-            models.Notification.message.startswith(legacy_prefix),
-        ).all()
-        for notification in legacy_notifications:
-            notification.is_read = True
-            if not notification.message.startswith("Resolved: "):
-                notification.message = f"Resolved: {notification.message}"
-
-        if branch_inventory.stock_quantity > branch_inventory.minimum_stock:
-            for notification in notifications:
-                notification.is_read = True
-                if not notification.message.startswith("Resolved: "):
-                    notification.message = f"Resolved: {notification.message}"
-            return
-
-        branch_name = branch_inventory.branch.name
-        message = (
-            f"{notification_prefix} Product: {product.name[:55]}; "
-            f"SKU: {product.sku[:40]}; Branch: {branch_name[:40]}; "
-            f"Current stock: {branch_inventory.stock_quantity}."
-        )
-        managers = models.User.query.filter(
-            models.User.role.in_(("admin", "manager")),
-            models.User.is_active.is_(True),
-        ).all()
-        active_by_user = {}
-        for notification in notifications:
-            if notification.user_id in active_by_user:
-                notification.is_read = True
-            else:
-                active_by_user[notification.user_id] = notification
-
-        for user in managers:
-            notification = active_by_user.get(user.id)
-            if notification is None:
-                db.session.add(
-                    models.Notification(
-                        user_id=user.id,
-                        message=message,
-                        is_read=False,
-                    )
-                )
-            elif notification.message != message:
-                notification.message = message
-
     @app.context_processor
     def notification_context():
-        user_id = session.get("user_id")
-        unread_notification_count = 0
-        if user_id:
-            unread_notification_count = models.Notification.query.filter_by(
-                user_id=user_id,
-                is_read=False,
-            ).count()
+        staff = _current_staff() if session.get("user_id") else None
+        unread_notification_count = visible_notifications(staff).filter_by(is_read=False).count() if staff else 0
         return {"unread_notification_count": unread_notification_count}
 
     def product_form_options():
@@ -488,9 +613,7 @@ def create_app(config=None):
 
         category = None
         try:
-            category_id = int(form_data["category_id"])
-            if category_id < 1:
-                raise ValueError
+            category_id = parse_record_id(form_data["category_id"])
             category = models.Category.query.filter_by(id=category_id).first()
         except ValueError:
             category = None
@@ -499,9 +622,7 @@ def create_app(config=None):
 
         branch = None
         try:
-            branch_id = int(form_data["branch_id"])
-            if branch_id < 1:
-                raise ValueError
+            branch_id = parse_record_id(form_data["branch_id"])
             branch = models.Branch.query.filter_by(id=branch_id).first()
         except ValueError:
             branch = None
@@ -515,7 +636,7 @@ def create_app(config=None):
         ):
             try:
                 value = Decimal(form_data[field])
-                if not value.is_finite() or value < 0:
+                if not value.is_finite() or not 0 <= value <= MAX_MONEY_AMOUNT:
                     raise InvalidOperation
                 prices[field] = value
             except InvalidOperation:
@@ -529,11 +650,11 @@ def create_app(config=None):
         for field, label in quantity_fields:
             try:
                 value = int(form_data[field])
-                if value < 0:
+                if not 0 <= value <= MAX_STOCK_QUANTITY:
                     raise ValueError
                 quantities[field] = value
             except ValueError:
-                errors.append(f"Поле «{label}» должно содержать неотрицательное целое число.")
+                errors.append(f"Поле «{label}» должно содержать целое число от 0 до {MAX_STOCK_QUANTITY}.")
 
         for error in errors:
             flash(error, "error")
@@ -627,8 +748,18 @@ def create_app(config=None):
             "email": email or None,
         }
 
+    def cli_admin(actor_id):
+        actor = db.session.get(models.User, actor_id)
+        if actor is None or not actor.is_active or (actor.role or "").lower() != "admin":
+            raise click.ClickException("Actor must be an active administrator.")
+        return actor
+
     @app.cli.command("create-admin")
-    def create_admin():
+    @click.option("--role", type=click.Choice(STAFF_ROLES), default="admin", show_default=True,
+                  help="Role for the new staff account.")
+    @click.option("--actor-id", type=click.IntRange(1, 2**63 - 1), help="Active administrator authorizing provisioning.")
+    def create_admin(role, actor_id):
+        actor = cli_admin(actor_id) if actor_id is not None else None
         username = click.prompt("Username", default="", show_default=False)
         email = click.prompt("Email", default="", show_default=False)
         password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
@@ -639,8 +770,12 @@ def create_app(config=None):
         if not email or not email.strip():
             raise click.ClickException("Email is required.")
 
+        if len(username.strip()) > 80 or len(email.strip()) > 120:
+            raise click.ClickException("Username or email is too long.")
         if len(password) < MIN_PASSWORD_LENGTH:
             raise click.ClickException(f"Password must be at least {MIN_PASSWORD_LENGTH} characters long.")
+        if len(password) > STAFF_PASSWORD_MAX_LENGTH:
+            raise click.ClickException("Password is too long.")
 
         if models.User.query.filter(db.func.lower(models.User.username) == username.strip().lower()).first():
             raise click.ClickException("Username already exists.")
@@ -648,17 +783,44 @@ def create_app(config=None):
         if models.User.query.filter(db.func.lower(models.User.email) == email.strip().lower()).first():
             raise click.ClickException("Email already exists.")
 
-        admin_user = models.User(
+        staff_user = models.User(
             username=username.strip(),
             email=email.strip().lower(),
             password_hash=generate_password_hash(password),
-            role="admin",
+            role=role,
             is_active=True,
         )
 
-        db.session.add(admin_user)
+        try:
+            db.session.add(staff_user)
+            db.session.flush()
+            add_audit(actor, "user_created", "user", staff_user.id, after=audit_values(staff_user, "role", "is_active"))
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            raise click.ClickException("Could not create the staff account and its audit record.") from None
+        click.echo(f"{role.title()} account '{staff_user.username}' created successfully.")
+
+    @app.cli.command("set-staff-role")
+    @click.argument("user_id", type=click.IntRange(1, 2**63 - 1))
+    @click.argument("role", type=click.Choice(STAFF_ROLES))
+    @click.option("--actor-id", required=True, type=click.IntRange(1, 2**63 - 1), help="Active administrator authorizing the change.")
+    def set_staff_role(user_id, role, actor_id):
+        actor = cli_admin(actor_id)
+        target = db.session.get(models.User, user_id)
+        if target is None:
+            raise click.ClickException("Staff account does not exist.")
+        if actor.id == target.id and role != "admin":
+            raise click.ClickException("Administrators cannot demote their own account.")
+        if (target.role or "").lower() == role:
+            click.echo("The staff account already has this role.")
+            return
+        before = {"role": (target.role or "").lower()}
+        branch_id = target.employee.branch_id if target.employee else None
+        target.role = role
+        add_audit(actor, "user_role_changed", "user", target.id, branch_id=branch_id, before=before, after={"role": role})
         db.session.commit()
-        click.echo(f"Admin account '{admin_user.username}' created successfully.")
+        click.echo("Staff role updated.")
 
     @app.route("/")
     @login_required
@@ -686,7 +848,7 @@ def create_app(config=None):
             branch_value = request.args.get("branch_id", "").strip()
             if branch_value:
                 try:
-                    requested_branch_id = int(branch_value)
+                    requested_branch_id = parse_record_id(branch_value)
                 except (TypeError, ValueError):
                     requested_branch_id = None
                 selected_branch = (
@@ -790,14 +952,17 @@ def create_app(config=None):
         if request.method == "POST":
             identifier = request.form.get("identifier", "").strip()
             password = request.form.get("password", "")
+            valid_identifier = 0 < len(identifier) <= STAFF_IDENTIFIER_MAX_LENGTH
+            valid_password = 0 < len(password) <= STAFF_PASSWORD_MAX_LENGTH
+            normalized_identifier = identifier.lower() if valid_identifier else ""
 
-            if not identifier or not password:
-                flash("Укажите электронную почту или имя пользователя и пароль.", "error")
-                return render_template("login.html")
+            if staff_auth_rate_limited(normalized_identifier):
+                log_security_event("authentication_failed", "rate_limited")
+                flash("Слишком много попыток входа. Попробуйте позже.", "error")
+                return render_template("login.html"), 429, {"Retry-After": str(app.config["STAFF_AUTH_RATE_WINDOW"])}
 
             user = None
-            if identifier:
-                normalized_identifier = identifier.lower()
+            if valid_identifier and valid_password:
                 user = models.User.query.filter(
                     db.func.lower(models.User.username) == normalized_identifier
                 ).first()
@@ -806,18 +971,19 @@ def create_app(config=None):
                         db.func.lower(models.User.email) == normalized_identifier
                     ).first()
 
-            if user is None or not check_password_hash(user.password_hash, password):
+            password_matches = valid_password and check_password_hash(
+                user.password_hash if user is not None else dummy_auth_password_hash, password,
+            )
+            if user is None or not password_matches or not user.is_active or not user.session_version:
+                log_security_event("authentication_failed", "invalid_credentials")
                 flash("Неверные данные для входа.", "error")
-                return render_template("login.html")
-
-            if not user.is_active:
-                flash("Ваша учётная запись неактивна.", "error")
                 return render_template("login.html")
 
             session.clear()
             session["user_id"] = user.id
             session["username"] = user.username
             session["role"] = (user.role or "").lower()
+            session["staff_session_version"] = user.session_version
             flash("Вход выполнен.", "success")
             return redirect(url_for("home"))
 
@@ -826,52 +992,10 @@ def create_app(config=None):
     @app.route("/register", methods=["GET", "POST"])
     def register():
         if request.method == "POST":
-            username = request.form.get("username", "").strip()
-            email = request.form.get("email", "").strip()
-            password = request.form.get("password", "")
-            confirm_password = request.form.get("confirm_password", "")
-            role = request.form.get("role", "").strip().lower()
-
-            if not username or not email or not password or not confirm_password or not role:
-                flash("Заполните все поля регистрации.", "error")
-                return render_template("register.html")
-
-            if role not in ALLOWED_ROLES:
-                flash("Самостоятельная регистрация доступна только для ролей «Сотрудник» и «Менеджер».", "error")
-                return render_template("register.html")
-
-            if len(password) < MIN_PASSWORD_LENGTH:
-                flash(f"Пароль должен содержать не менее {MIN_PASSWORD_LENGTH} символов.", "error")
-                return render_template("register.html")
-
-            if password != confirm_password:
-                flash("Пароли не совпадают.", "error")
-                return render_template("register.html")
-
-            if models.User.query.filter(db.func.lower(models.User.username) == username.lower()).first():
-                flash("Это имя пользователя уже занято.", "error")
-                return render_template("register.html")
-
-            if models.User.query.filter(db.func.lower(models.User.email) == email.lower()).first():
-                flash("Эта электронная почта уже зарегистрирована.", "error")
-                return render_template("register.html")
-
-            new_user = models.User(
-                username=username,
-                email=email.lower(),
-                password_hash=generate_password_hash(password),
-                role=role,
-                is_active=True,
-            )
-            db.session.add(new_user)
-            db.session.commit()
-
-            flash("Регистрация завершена. Войдите в систему.", "success")
-            return redirect(url_for("login"))
-
+            return render_template("register.html"), 403
         return render_template("register.html")
 
-    @app.route("/logout")
+    @app.post("/logout")
     @login_required
     def logout():
         session.clear()
@@ -898,6 +1022,10 @@ def create_app(config=None):
                 flash("Заполните все поля пароля.", "error")
                 return render_template("profile.html", user=user)
 
+            if max(map(len, (current_password, new_password, confirm_new_password))) > STAFF_PASSWORD_MAX_LENGTH:
+                flash(f"Пароль не может содержать более {STAFF_PASSWORD_MAX_LENGTH} символов.", "error")
+                return render_template("profile.html", user=user)
+
             if not check_password_hash(user.password_hash, current_password):
                 flash("Текущий пароль указан неверно.", "error")
                 return render_template("profile.html", user=user)
@@ -918,6 +1046,11 @@ def create_app(config=None):
             return redirect(url_for("login"))
 
         return render_template("profile.html", user=user)
+
+    @app.get("/audit-log")
+    @role_required("admin")
+    def audit_log():
+        return render_template("audit_log.html", **audit_page(request.args))
 
     @app.route("/users")
     @login_required
@@ -970,9 +1103,7 @@ def create_app(config=None):
         employee = None
         if employee_id_value:
             try:
-                employee_id = int(employee_id_value)
-                if employee_id < 1:
-                    raise ValueError
+                employee_id = parse_record_id(employee_id_value)
             except ValueError:
                 flash("Выберите существующего сотрудника.", "error")
                 return redirect(url_for("users"))
@@ -990,7 +1121,13 @@ def create_app(config=None):
                 flash("Этот сотрудник уже связан с другой учётной записью.", "error")
                 return redirect(url_for("users"))
 
-        target_user.employee_id = employee.id if employee is not None else None
+        old_employee = target_user.employee
+        employee_id = employee.id if employee is not None else None
+        if target_user.employee_id != employee_id:
+            audit("user_employee_changed", "user", target_user,
+                  branch_id=employee.branch_id if employee else old_employee.branch_id if old_employee else None,
+                  before={"employee_id": target_user.employee_id}, after={"employee_id": employee_id})
+        target_user.employee_id = employee_id
         try:
             db.session.commit()
         except IntegrityError:
@@ -1017,7 +1154,11 @@ def create_app(config=None):
             flash("Нельзя деактивировать собственную учётную запись администратора.", "error")
             return redirect(url_for("users"))
 
-        target_user.is_active = not target_user.is_active
+        before = target_user.is_active
+        target_user.is_active = not before
+        audit("user_activated" if target_user.is_active else "user_deactivated", "user", target_user,
+              branch_id=target_user.employee.branch_id if target_user.employee else None,
+              before={"is_active": before}, after={"is_active": target_user.is_active})
         db.session.commit()
 
         status = "активирована" if target_user.is_active else "деактивирована"
@@ -1075,6 +1216,8 @@ def create_app(config=None):
 
             branch = models.Branch(name=name, address=address, phone=phone or None, status=status)
             db.session.add(branch)
+            db.session.flush()
+            audit("branch_created", "branch", branch, branch_id=branch.id, after=audit_values(branch, "status"))
             db.session.commit()
             flash("Филиал создан.", "success")
             return redirect(url_for("branches"))
@@ -1091,6 +1234,7 @@ def create_app(config=None):
             return redirect(url_for("branches"))
 
         if request.method == "POST":
+            before = audit_values(branch, "status")
             branch.name = request.form.get("name", "").strip()
             branch.address = request.form.get("address", "").strip()
             branch.phone = request.form.get("phone", "").strip() or None
@@ -1108,6 +1252,9 @@ def create_app(config=None):
                 flash("Выберите корректный статус филиала.", "error")
                 return render_template("branch_form.html", branch=branch, mode="edit", form_action=url_for("branch_edit", branch_id=branch.id))
 
+            if db.session.is_modified(branch):
+                audit("branch_updated", "branch", branch, branch_id=branch.id,
+                      before=before, after=audit_values(branch, "status"))
             db.session.commit()
             flash("Данные филиала обновлены.", "success")
             return redirect(url_for("branches"))
@@ -1118,6 +1265,8 @@ def create_app(config=None):
     @login_required
     @role_required("admin")
     def branch_delete(branch_id):
+        if db.engine.dialect.name == "sqlite":
+            db.session.execute(text("BEGIN IMMEDIATE"))
         branch = models.Branch.query.get(branch_id)
         if branch is None:
             flash("Филиал не найден.", "error")
@@ -1126,6 +1275,7 @@ def create_app(config=None):
         dependent_checks = [
             (models.Employee.query.filter_by(branch_id=branch.id).first(), "employees"),
             (models.Product.query.filter_by(branch_id=branch.id).first(), "products"),
+            (models.BranchInventory.query.filter_by(branch_id=branch.id).first(), "branch_inventory"),
             (models.Sale.query.filter_by(branch_id=branch.id).first(), "sales"),
             (models.Expense.query.filter_by(branch_id=branch.id).first(), "expenses"),
         ]
@@ -1163,7 +1313,7 @@ def create_app(config=None):
 
         if branch_filter:
             try:
-                branch_id = int(branch_filter)
+                branch_id = parse_record_id(branch_filter)
             except ValueError:
                 branch_id = None
             if branch_id is not None and models.Branch.query.get(branch_id) is not None:
@@ -1249,7 +1399,7 @@ def create_app(config=None):
                 return render_template("employee_form.html", employee=form_data, branches=branches, mode="create")
 
             try:
-                branch_id = int(branch_id_raw)
+                branch_id = parse_record_id(branch_id_raw)
             except ValueError:
                 flash("Выберите корректный филиал.", "error")
                 return render_template("employee_form.html", employee=form_data, branches=branches, mode="create")
@@ -1281,6 +1431,9 @@ def create_app(config=None):
                 status=status,
             )
             db.session.add(employee)
+            db.session.flush()
+            audit("employee_created", "employee", employee, branch_id=employee.branch_id,
+                  after=audit_values(employee, "branch_id", "status"))
             db.session.commit()
             flash("Сотрудник добавлен.", "success")
             return redirect(url_for("employees"))
@@ -1343,7 +1496,7 @@ def create_app(config=None):
                 return render_template("employee_form.html", employee=form_data, branches=branches, mode="edit", employee_id=employee.id)
 
             try:
-                branch_id = int(branch_id_raw)
+                branch_id = parse_record_id(branch_id_raw)
             except ValueError:
                 flash("Выберите корректный филиал.", "error")
                 return render_template("employee_form.html", employee=form_data, branches=branches, mode="edit", employee_id=employee.id)
@@ -1366,6 +1519,7 @@ def create_app(config=None):
                     flash("Сотрудник с такой электронной почтой уже существует.", "error")
                     return render_template("employee_form.html", employee=form_data, branches=branches, mode="edit", employee_id=employee.id)
 
+            old_branch_id = employee.branch_id
             employee.full_name = full_name
             employee.position = position
             employee.phone = phone or None
@@ -1373,6 +1527,9 @@ def create_app(config=None):
             employee.hire_date = parsed_hire_date
             employee.branch_id = branch.id
             employee.status = status
+            if old_branch_id != branch.id:
+                audit("employee_branch_changed", "employee", employee, branch_id=branch.id,
+                      before={"branch_id": old_branch_id}, after={"branch_id": branch.id})
             db.session.commit()
             flash("Данные сотрудника обновлены.", "success")
             return redirect(url_for("employees"))
@@ -1453,7 +1610,9 @@ def create_app(config=None):
                 if employee_branch_id is not None
                 else None
             )
-            branches = [selected_branch] if selected_branch is not None else []
+            if selected_branch is None:
+                return render_template("403.html", requested_path=request.path), 403
+            branches = [selected_branch]
 
         if branch_error:
             flash("Выбранный филиал не найден. Показан безопасный филиал.", "error")
@@ -1487,7 +1646,7 @@ def create_app(config=None):
 
         if category_filter:
             try:
-                category_filter_id = int(category_filter)
+                category_filter_id = parse_record_id(category_filter)
             except ValueError:
                 category_filter_id = -1
             query = query.filter(models.Product.category_id == category_filter_id)
@@ -1542,7 +1701,9 @@ def create_app(config=None):
                 if employee_branch_id is not None
                 else None
             )
-            branches = [employee_branch] if employee_branch is not None else []
+            if employee_branch is None:
+                return render_template("403.html", requested_path=request.path), 403
+            branches = [employee_branch]
 
         inventory_by_branch = {
             inventory.branch_id: inventory
@@ -1600,19 +1761,23 @@ def create_app(config=None):
                 try:
                     db.session.add(product)
                     db.session.flush()
-                    db.session.add(models.BranchInventory(
+                    branch_inventory = models.BranchInventory(
                         branch_id=product_data["branch_id"],
                         product_id=product.id,
                         stock_quantity=product_data["stock_quantity"],
                         minimum_stock=product_data["minimum_stock"],
-                    ))
+                    )
+                    db.session.add(branch_inventory)
+                    db.session.flush()
+                    sync_low_stock_notifications(branch_inventory)
+                    db.session.refresh(product, ["purchase_price", "selling_price"])
+                    audit("product_created", "product", product, branch_id=product.branch_id,
+                          after=audit_values(product, "category_id", "purchase_price", "selling_price",
+                                             "stock_quantity", "minimum_stock"))
                     db.session.commit()
                 except SQLAlchemyError:
                     db.session.rollback()
-                    current_app.logger.exception(
-                        "Failed to create product %s.",
-                        product.sku,
-                    )
+                    current_app.logger.exception("Failed to create product.")
                     flash(
                         "Не удалось создать товар. Попробуйте ещё раз.",
                         "error",
@@ -1661,10 +1826,17 @@ def create_app(config=None):
 
             product_data = validate_product_form(form_data, product.id)
             if product_data is not None:
+                fields = ("branch_id", "category_id", "purchase_price", "selling_price")
+                before = audit_values(product, *fields)
                 for field, value in product_data.items():
                     if field not in {"stock_quantity", "minimum_stock"}:
                         setattr(product, field, value)
                 try:
+                    if db.session.is_modified(product):
+                        db.session.flush()
+                        db.session.refresh(product, ["purchase_price", "selling_price"])
+                        audit("product_updated", "product", product, branch_id=product.branch_id,
+                              before=before, after=audit_values(product, *fields))
                     db.session.commit()
                 except SQLAlchemyError:
                     db.session.rollback()
@@ -1698,6 +1870,8 @@ def create_app(config=None):
     @login_required
     @role_required("admin", "manager")
     def product_delete(product_id):
+        if db.engine.dialect.name == "sqlite":
+            db.session.execute(text("BEGIN IMMEDIATE"))
         product = models.Product.query.filter_by(id=product_id).first()
         if product is None:
             flash("Товар не найден.", "error")
@@ -1711,6 +1885,11 @@ def create_app(config=None):
             flash("Нельзя удалить товар: для него сохранена история складских операций.", "error")
             return redirect(url_for("product_detail", product_id=product.id))
 
+        audit("product_deleted", "product", product, branch_id=product.branch_id,
+              before=audit_values(product, "category_id", "purchase_price", "selling_price"))
+        for inventory in product.branch_inventories:
+            resolve_low_stock_notifications(inventory)
+            db.session.delete(inventory)
         db.session.delete(product)
         db.session.commit()
         flash("Товар удалён.", "success")
@@ -1880,21 +2059,34 @@ def create_app(config=None):
             value = request.form.get(field_name, "").strip()
             try:
                 parsed = int(value)
-                if parsed < 0:
+                if not 0 <= parsed <= MAX_STOCK_QUANTITY:
                     raise ValueError
                 return parsed
             except ValueError:
-                flash(f"Поле «{label}» должно содержать неотрицательное целое число.", "error")
+                flash(f"Поле «{label}» должно содержать целое число от 0 до {MAX_STOCK_QUANTITY}.", "error")
                 return None
 
         if request.method == "POST":
             action = request.form.get("action", "").strip()
 
+            if action == "sync_low_stock":
+                try:
+                    if db.engine.dialect.name == "sqlite":
+                        db.session.execute(text("BEGIN IMMEDIATE"))
+                    for branch_inventory in models.BranchInventory.query.all():
+                        sync_low_stock_notifications(branch_inventory)
+                    db.session.commit()
+                except SQLAlchemyError:
+                    db.session.rollback()
+                    current_app.logger.exception("Failed to synchronize branch low-stock notifications.")
+                    flash("Не удалось обновить уведомления о низком остатке. Попробуйте ещё раз.", "error")
+                else:
+                    flash("Уведомления об остатках обновлены.", "success")
+                return inventory_redirect()
+
             product_id_value = request.form.get("product_id", "").strip()
             try:
-                product_id = int(product_id_value)
-                if product_id < 1:
-                    raise ValueError
+                product_id = parse_record_id(product_id_value)
             except ValueError:
                 flash("Выберите существующий товар.", "error")
                 return inventory_redirect()
@@ -1946,6 +2138,8 @@ def create_app(config=None):
                             )
                         )
                     sync_low_stock_notifications(branch_inventory)
+                    audit("inventory_assigned", "inventory", branch_inventory, branch_id=selected_branch_id,
+                          after=audit_values(branch_inventory, "product_id", "stock_quantity", "minimum_stock"))
                     db.session.commit()
                 except SQLAlchemyError:
                     db.session.rollback()
@@ -1981,9 +2175,14 @@ def create_app(config=None):
                 )
                 if minimum_stock is None:
                     return inventory_redirect()
+                old_minimum = branch_inventory.minimum_stock
                 try:
                     branch_inventory.minimum_stock = minimum_stock
                     sync_low_stock_notifications(branch_inventory)
+                    if old_minimum != minimum_stock:
+                        audit("inventory_threshold_changed", "inventory", branch_inventory, branch_id=selected_branch_id,
+                              before={"minimum_stock": old_minimum},
+                              after={"product_id": product.id, "minimum_stock": minimum_stock})
                     db.session.commit()
                 except SQLAlchemyError:
                     db.session.rollback()
@@ -2013,10 +2212,10 @@ def create_app(config=None):
             quantity_value = request.form.get("quantity", "").strip()
             try:
                 quantity = int(quantity_value)
-                if quantity < 1:
+                if not 1 <= quantity <= MAX_STOCK_QUANTITY:
                     raise ValueError
             except ValueError:
-                flash("Количество должно быть положительным целым числом.", "error")
+                flash(f"Количество должно быть целым числом от 1 до {MAX_STOCK_QUANTITY}.", "error")
                 return inventory_redirect()
 
             stock_update = update(models.BranchInventory).where(
@@ -2025,7 +2224,9 @@ def create_app(config=None):
                 models.BranchInventory.product_id == product.id,
             )
             if transaction_type == "stock_in":
-                stock_update = stock_update.values(
+                stock_update = stock_update.where(
+                    models.BranchInventory.stock_quantity <= MAX_STOCK_QUANTITY - quantity
+                ).values(
                     stock_quantity=(
                         models.BranchInventory.stock_quantity + quantity
                     )
@@ -2043,11 +2244,10 @@ def create_app(config=None):
                 result = db.session.execute(stock_update)
                 if result.rowcount != 1:
                     db.session.rollback()
-                    flash(
-                        "Недостаточно товара на складе для списания. "
-                        "Обновите страницу и попробуйте ещё раз.",
-                        "error",
-                    )
+                    if transaction_type == "stock_in":
+                        flash(f"Остаток не может превышать {MAX_STOCK_QUANTITY}. Обновите страницу и попробуйте ещё раз.", "error")
+                    else:
+                        flash("Недостаточно товара на складе для списания. Обновите страницу и попробуйте ещё раз.", "error")
                     return inventory_redirect()
 
                 db.session.refresh(branch_inventory)
@@ -2060,6 +2260,11 @@ def create_app(config=None):
                     )
                 )
                 sync_low_stock_notifications(branch_inventory)
+                stock_after = branch_inventory.stock_quantity
+                stock_before = stock_after - quantity if transaction_type == "stock_in" else stock_after + quantity
+                audit(f"inventory_{transaction_type}", "inventory", branch_inventory, branch_id=selected_branch_id,
+                      before={"stock_quantity": stock_before},
+                      after={"product_id": product.id, "stock_quantity": stock_after, "quantity": quantity})
                 db.session.commit()
             except SQLAlchemyError:
                 db.session.rollback()
@@ -2097,21 +2302,6 @@ def create_app(config=None):
             models.Product.name.asc(),
             models.Product.id.asc(),
         ).all()
-
-        try:
-            for branch_inventory in models.BranchInventory.query.all():
-                sync_low_stock_notifications(branch_inventory)
-            db.session.commit()
-        except SQLAlchemyError:
-            db.session.rollback()
-            current_app.logger.exception(
-                "Failed to synchronize branch low-stock notifications."
-            )
-            flash(
-                "Не удалось обновить уведомления о низком остатке. "
-                "Попробуйте ещё раз.",
-                "error",
-            )
 
         transaction_rows = db.session.query(
             models.InventoryTransaction,
@@ -2161,45 +2351,46 @@ def create_app(config=None):
     @login_required
     @role_required("admin", "manager", "employee")
     def notifications():
-        user_notifications = models.Notification.query.filter_by(
-            user_id=session.get("user_id")
-        ).order_by(
+        query = visible_notifications(_current_staff())
+        per_page = 25
+        pages = max(1, (query.count() + per_page - 1) // per_page)
+        page = min(max(1, request.args.get("page", 1, type=int)), pages)
+        user_notifications = query.order_by(
             models.Notification.created_at.desc(),
             models.Notification.id.desc(),
-        ).all()
+        ).offset((page - 1) * per_page).limit(per_page).all()
         return render_template(
             "notifications.html",
             notifications=user_notifications,
+            page=page,
+            pages=pages,
         )
 
     @app.route("/notifications/<int:notification_id>/read", methods=["POST"])
     @login_required
     @role_required("admin", "manager", "employee")
     def notification_mark_read(notification_id):
-        notification = models.Notification.query.filter_by(
-            id=notification_id,
-            user_id=session.get("user_id"),
-        ).first()
+        notification = visible_notifications(_current_staff()).filter_by(id=notification_id).first()
+        page = request.form.get("page", 1, type=int)
         if notification is None:
             flash("Уведомление не найдено.", "error")
-            return redirect(url_for("notifications"))
+            return redirect(url_for("notifications", page=page))
 
         notification.is_read = True
         db.session.commit()
         flash("Уведомление отмечено как прочитанное.", "success")
-        return redirect(url_for("notifications"))
+        return redirect(url_for("notifications", page=page))
 
     @app.route("/notifications/read-all", methods=["POST"])
     @login_required
     @role_required("admin", "manager", "employee")
     def notifications_mark_all_read():
-        models.Notification.query.filter_by(
-            user_id=session.get("user_id"),
-            is_read=False,
-        ).update({"is_read": True}, synchronize_session=False)
+        visible_notifications(_current_staff()).filter_by(is_read=False).update(
+            {"is_read": True}, synchronize_session=False,
+        )
         db.session.commit()
         flash("Все уведомления отмечены как прочитанные.", "success")
-        return redirect(url_for("notifications"))
+        return redirect(url_for("notifications", page=request.form.get("page", 1, type=int)))
 
     @app.route("/sales")
     @login_required
@@ -2288,6 +2479,8 @@ def create_app(config=None):
             or not items
         ):
             return jsonify(error="Выберите клиента и добавьте товары в корзину."), 400
+        if len(items) > MAX_CART_ITEMS:
+            return jsonify(error=f"В корзине может быть не больше {MAX_CART_ITEMS} позиций."), 400
 
         user = db.session.get(models.User, session.get("user_id"))
         customer = db.session.get(models.Customer, customer_id)
@@ -2319,7 +2512,7 @@ def create_app(config=None):
                 type(product_id) is not int
                 or product_id < 1
                 or type(quantity) is not int
-                or quantity <= 0
+                or not 1 <= quantity <= MAX_STOCK_QUANTITY
                 or product_id in product_quantities
             ):
                 return jsonify(error="Некорректный состав корзины."), 400
@@ -2714,7 +2907,7 @@ def create_app(config=None):
             password_hash = (
                 customer.password_hash
                 if customer is not None and customer.password_hash
-                else dummy_customer_password_hash
+                else dummy_auth_password_hash
             )
             password_matches = (
                 check_password_hash(password_hash, password)
@@ -3086,6 +3279,8 @@ def create_app(config=None):
         items_payload = payload.get("items")
         if not isinstance(items_payload, list) or not items_payload:
             return jsonify(error="Корзина пуста."), 400
+        if len(items_payload) > MAX_CART_ITEMS:
+            return jsonify(error=f"В корзине может быть не больше {MAX_CART_ITEMS} позиций."), 400
 
         product_quantities = []
         seen_product_ids = set()
@@ -3101,8 +3296,8 @@ def create_app(config=None):
                 or product_id > 0x7FFFFFFFFFFFFFFF
             ):
                 return jsonify(error="В корзине указан некорректный товар."), 400
-            if type(quantity) is not int or quantity <= 0:
-                return jsonify(error="Количество товара должно быть положительным целым числом."), 400
+            if type(quantity) is not int or not 1 <= quantity <= MAX_STOCK_QUANTITY:
+                return jsonify(error=f"Количество товара должно быть целым числом от 1 до {MAX_STOCK_QUANTITY}."), 400
             if product_id in seen_product_ids:
                 return jsonify(error="Один и тот же товар указан в корзине несколько раз."), 400
 
@@ -3142,13 +3337,14 @@ def create_app(config=None):
                     db.session.execute(text("BEGIN IMMEDIATE"))
 
                 user = db.session.get(models.User, user_id)
-                if user is None or not user.is_active:
-                    raise CheckoutError("Учётная запись недоступна. Войдите в систему снова.")
+                if not _staff_session_matches(user):
+                    return _staff_login_required_response()
 
                 role = (user.role or "").lower()
                 if role == "employee":
                     branch_id = models.resolve_employee_branch_id(user)
                     if branch_id is None:
+                        log_security_event("access_denied", "invalid_branch_assignment", user)
                         raise CheckoutError(
                             "Ваша учётная запись не связана с действующим сотрудником и филиалом. "
                             "Обратитесь к администратору."
@@ -3162,6 +3358,7 @@ def create_app(config=None):
                     ):
                         raise CheckoutError("Выберите существующий филиал.")
                 else:
+                    log_security_event("access_denied", "role_forbidden", user)
                     raise CheckoutError("У вас нет доступа к оформлению продаж.")
 
                 branch = db.session.get(models.Branch, branch_id)
@@ -3390,6 +3587,8 @@ def create_app(config=None):
                     response_data["guest_claim_configuration_error"] = (
                         "QR-код временно недоступен: настройте BMS_PUBLIC_BASE_URL или откройте POS через доступный сети адрес."
                     )
+                add_audit(user, "sale_completed", "sale", sale.id, branch_id=branch.id,
+                          after={"total_amount": sale_total, "amount_paid": amount_paid, "item_count": len(priced_items)})
         except CheckoutError as error:
             db.session.rollback()
             return jsonify(error=str(error)), 400
@@ -3799,7 +3998,7 @@ def create_app(config=None):
             branch_value = request.args.get("branch_id", "").strip()
             if branch_value and branch_value != "all":
                 try:
-                    branch_id = int(branch_value)
+                    branch_id = parse_record_id(branch_value)
                 except ValueError:
                     branch_id = None
                 selected_branch = db.session.get(models.Branch, branch_id) if branch_id else None
@@ -3839,7 +4038,7 @@ def create_app(config=None):
         selected_category = None
         if category_value:
             try:
-                category_id = int(category_value)
+                category_id = parse_record_id(category_value)
             except ValueError:
                 category_id = None
             selected_category = db.session.get(models.ExpenseCategory, category_id) if category_id else None
@@ -3910,11 +4109,9 @@ def create_app(config=None):
                 amount = Decimal(form_data["amount"].replace(" ", ""))
             except (InvalidOperation, ValueError):
                 amount = None
-            category = db.session.get(models.ExpenseCategory, int(form_data["category_id"])) if form_data["category_id"].isdigit() else None
-            try:
-                branch_id = int(form_data["branch_id"])
-            except (TypeError, ValueError):
-                branch_id = None
+            category_id = optional_record_id(form_data["category_id"])
+            branch_id = optional_record_id(form_data["branch_id"])
+            category = db.session.get(models.ExpenseCategory, category_id) if category_id else None
             branch = db.session.get(models.Branch, branch_id) if branch_id else None
 
             errors = []
@@ -3922,6 +4119,8 @@ def create_app(config=None):
                 errors.append("Укажите корректную дату расхода.")
             if amount is None or not amount.is_finite() or amount <= 0:
                 errors.append("Сумма расхода должна быть больше нуля.")
+            elif amount > MAX_MONEY_AMOUNT:
+                errors.append(f"Сумма расхода не может превышать {MAX_MONEY_AMOUNT} сом.")
             if not form_data["description"]:
                 errors.append("Укажите описание расхода.")
             elif len(form_data["description"]) > 255:
@@ -3943,6 +4142,10 @@ def create_app(config=None):
                     branch_id=branch.id,
                 )
                 db.session.add(expense)
+                db.session.flush()
+                db.session.refresh(expense, ["amount"])
+                audit("expense_created", "expense", expense, branch_id=branch.id,
+                      after=audit_values(expense, "amount", "category_id", "date"))
                 db.session.commit()
                 flash("Расход создан.", "success")
                 return redirect(url_for("expense_detail", expense_id=expense.id))
@@ -4011,14 +4214,18 @@ def create_app(config=None):
                 amount = Decimal(form_data["amount"].replace(" ", ""))
             except (InvalidOperation, ValueError):
                 amount = None
-            category = db.session.get(models.ExpenseCategory, int(form_data["category_id"])) if form_data["category_id"].isdigit() else None
-            branch = db.session.get(models.Branch, int(form_data["branch_id"])) if form_data["branch_id"].isdigit() else None
+            category_id = optional_record_id(form_data["category_id"])
+            branch_id = optional_record_id(form_data["branch_id"])
+            category = db.session.get(models.ExpenseCategory, category_id) if category_id else None
+            branch = db.session.get(models.Branch, branch_id) if branch_id else None
 
             errors = []
             if parsed_date is None:
                 errors.append("Укажите корректную дату расхода.")
             if amount is None or not amount.is_finite() or amount <= 0:
                 errors.append("Сумма расхода должна быть больше нуля.")
+            elif amount > MAX_MONEY_AMOUNT:
+                errors.append(f"Сумма расхода не может превышать {MAX_MONEY_AMOUNT} сом.")
             if not form_data["description"]:
                 errors.append("Укажите описание расхода.")
             elif len(form_data["description"]) > 255:
@@ -4029,12 +4236,19 @@ def create_app(config=None):
                 errors.append("Выберите существующий филиал.")
 
             if not errors:
+                fields = ("branch_id", "amount", "category_id", "date")
+                before = audit_values(expense, *fields)
                 expense.date = parsed_date
                 expense.amount = amount
                 expense.description = form_data["description"]
                 expense.category_id = category.id
                 expense.category = category.name
                 expense.branch_id = branch.id
+                if db.session.is_modified(expense):
+                    db.session.flush()
+                    db.session.refresh(expense, ["amount"])
+                    audit("expense_updated", "expense", expense, branch_id=branch.id,
+                          before=before, after=audit_values(expense, *fields))
                 db.session.commit()
                 flash("Расход обновлён.", "success")
                 return redirect(url_for("expense_detail", expense_id=expense.id))
@@ -4057,6 +4271,8 @@ def create_app(config=None):
         if expense is None:
             flash("Расход не найден.", "error")
             return redirect(url_for("expenses"))
+        audit("expense_deleted", "expense", expense, branch_id=expense.branch_id,
+              before=audit_values(expense, "amount", "category_id", "date"))
         db.session.delete(expense)
         db.session.commit()
         flash("Расход удалён.", "success")
@@ -4256,7 +4472,7 @@ def create_app(config=None):
                 selected_branch_id = "all"
             elif requested_branch_id is not None:
                 try:
-                    requested_id = int(requested_branch_id)
+                    requested_id = parse_record_id(requested_branch_id)
                 except (TypeError, ValueError):
                     return render_template(
                         "branch_report.html",
@@ -4275,7 +4491,7 @@ def create_app(config=None):
             selected_branch_id = "all"
         elif requested_branch_id is not None:
             try:
-                selected_branch_id = int(requested_branch_id)
+                selected_branch_id = parse_record_id(requested_branch_id)
             except (TypeError, ValueError):
                 return render_template(
                     "branch_report.html",

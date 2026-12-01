@@ -27,6 +27,7 @@
         </div>
         {% if can_manage %}
         <form class="customer-delete-form" method="POST" action="{{ url_for('customer_delete', customer_id=customer.id) }}" onsubmit="return confirm('Удалить клиента? Клиента с историей покупок удалить нельзя.');">
+            {% include "_staff_csrf.html" %}
             <button class="danger-btn" type="submit">Удалить клиента</button>
         </form>
         {% endif %}

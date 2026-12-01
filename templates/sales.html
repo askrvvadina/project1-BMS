@@ -7,6 +7,7 @@
 <section class="pos-page"
     data-checkout-url="{{ url_for('sales_checkout') }}"
     data-loyalty-quote-url="{{ url_for('sales_loyalty_quote') }}"
+    data-csrf-token="{{ staff_csrf_token() }}"
     {% if can_select_branch and selected_branch %}data-branch-id="{{ selected_branch.id }}"{% endif %}>
     <div class="pos-feedback" id="pos-feedback" role="status" aria-live="polite" hidden></div>
     <div class="sales-page-actions">

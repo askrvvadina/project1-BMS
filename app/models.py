@@ -1,7 +1,8 @@
 from app import db
 from datetime import datetime, timezone
 from decimal import Decimal
-from sqlalchemy import DDL, event
+from secrets import token_hex
+from sqlalchemy import DDL, event, inspect, text
 
 
 class User(db.Model):
@@ -13,6 +14,7 @@ class User(db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
+    session_version = db.Column(db.String(32), nullable=False, default=lambda: token_hex(16))
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     employee_id = db.Column(
         db.Integer,
@@ -31,6 +33,13 @@ class User(db.Model):
         back_populates="created_by_user",
         foreign_keys="Sale.created_by_user_id",
     )
+
+
+@event.listens_for(User, "before_update")
+def _revoke_staff_sessions_for_account_change(mapper, connection, user):
+    attributes = inspect(user).attrs
+    if attributes.is_active.history.has_changes() or attributes.password_hash.history.has_changes():
+        user.session_version = token_hex(16)
 
 
 class Branch(db.Model):
@@ -503,7 +512,7 @@ def resolve_employee_branch_id(user):
         return None
 
     employee = db.session.get(Employee, user.employee_id)
-    if employee is None:
+    if employee is None or employee.status != "active":
         return None
 
     branch = db.session.get(Branch, employee.branch_id)
@@ -568,8 +577,19 @@ class Expense(db.Model):
     )
 
 
+ACTIVE_NOTIFICATION_EVENT = text("event_key IS NOT NULL AND resolved_at IS NULL")
+
+
 class Notification(db.Model):
     __tablename__ = "notifications"
+    __table_args__ = (
+        db.Index(
+            "uq_notifications_active_event_recipient", "user_id", "event_key",
+            unique=True, sqlite_where=ACTIVE_NOTIFICATION_EVENT, postgresql_where=ACTIVE_NOTIFICATION_EVENT,
+        ),
+        db.Index("ix_notifications_user_created", "user_id", "created_at", "id"),
+        db.Index("ix_notifications_user_unread", "user_id", "is_read"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -582,10 +602,19 @@ class Notification(db.Model):
     message = db.Column(db.String(255), nullable=False)
     is_read = db.Column(db.Boolean, nullable=False, default=False)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    event_key = db.Column(db.String(80), nullable=True)
+    branch_id = db.Column(db.Integer, nullable=True)
+    resolved_at = db.Column(db.DateTime, nullable=True)
 
 
 class AuditLog(db.Model):
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        db.Index("ix_audit_logs_created", "created_at", "id"),
+        db.Index("ix_audit_logs_actor_created", "actor_user_id", "created_at", "id"),
+        db.Index("ix_audit_logs_action_created", "action", "created_at", "id"),
+        db.Index("ix_audit_logs_branch_created", "branch_id", "created_at", "id"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -599,3 +628,11 @@ class AuditLog(db.Model):
     object_type = db.Column(db.String(100), nullable=False)
     object_id = db.Column(db.Integer)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    # Keep the historical identifier separate from the legacy foreign key.
+    actor_user_id = db.Column(db.Integer)
+    actor_name = db.Column(db.String(80))
+    actor_role = db.Column(db.String(20))
+    branch_id = db.Column(db.Integer)
+    description = db.Column(db.String(255))
+    before_values = db.Column(db.JSON(none_as_null=True))
+    after_values = db.Column(db.JSON(none_as_null=True))

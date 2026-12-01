@@ -242,6 +242,13 @@ class CustomerPortalTests(unittest.TestCase):
             ).status_code,
             400,
         )
+        self.csrf()
+        response = self.client.post(
+            "/portal/login",
+            base_url="https://bms.example.test",
+            data={"phone": "996555111222", "password": "wrong", "csrf_token": "неверный"},
+        )
+        self.assertEqual(response.status_code, 400)
 
     def test_login_attempts_are_rate_limited(self):
         for _ in range(2):

@@ -38,6 +38,7 @@
                             <a class="table-link" href="{{ url_for('branch_detail', branch_id=branch.id) }}">Просмотр</a>
                             <a class="table-link" href="{{ url_for('branch_edit', branch_id=branch.id) }}">Редактировать</a>
                             <form method="POST" action="{{ url_for('branch_delete', branch_id=branch.id) }}" onsubmit="return confirm('Удалить этот филиал? Это действие нельзя отменить.');">
+                                {% include "_staff_csrf.html" %}
                                 <button class="danger-btn" type="submit">Удалить</button>
                             </form>
                         </div>

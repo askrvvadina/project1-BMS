@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.models import (
     Branch,
     BranchInventory,
@@ -105,9 +106,7 @@ class BranchInventoryPageTests(unittest.TestCase):
     def client_for(self, role):
         client = self.app.test_client()
         user_id = self.ids["employee"] if role == "employee" else self.ids["admin"]
-        with client.session_transaction() as browser_session:
-            browser_session["user_id"] = user_id
-            browser_session["role"] = role
+        set_staff_session(self.app, client, user_id, role=role)
         return client
 
     def test_branch_preference_is_shared_and_products_use_branch_inventory(self):

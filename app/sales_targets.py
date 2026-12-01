@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from sqlalchemy.exc import IntegrityError
 
 from app import db
+from app.audit import add_audit
 from app.models import Branch, BranchSalesTarget, User
 
 DEFAULT_DAILY_TARGET = Decimal("15000.00")
@@ -196,7 +197,16 @@ def update_branch_sales_targets(branch_id, daily_target, monthly_target=None, ac
         raise ValueError("Branch does not exist.")
 
     daily_target = validate_sales_target(daily_target, "Daily sales target")
-    targets = get_branch_sales_targets(branch.id, create_defaults=True)
+    if db.engine.dialect.name == "sqlite":
+        # Serialize first-time creation and take the before value under the write lock.
+        connection = db.session.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+    targets = get_branch_sales_targets(branch.id)
+    old_daily_target = targets.daily_target if targets is not None else DEFAULT_DAILY_TARGET
+    if targets is None:
+        targets = BranchSalesTarget(branch_id=branch.id)
+        db.session.add(targets)
     targets.daily_target = daily_target
     # Keep the legacy column synchronized, but never use it for calculations.
     targets.monthly_target = calculate_monthly_sales_target(
@@ -204,5 +214,9 @@ def update_branch_sales_targets(branch_id, daily_target, monthly_target=None, ac
         date.today().year,
         date.today().month,
     )
+    if old_daily_target != daily_target:
+        db.session.flush()
+        add_audit(actor, "branch_target_changed", "branch_sales_target", targets.id, branch_id=branch.id,
+                  before={"daily_target": old_daily_target}, after={"daily_target": daily_target})
     db.session.commit()
     return targets

@@ -16,6 +16,7 @@
         <tr><td>{{ category.name }}</td><td><div class="row-actions">
             <a class="table-link" href="{{ url_for('expense_category_edit', category_id=category.id) }}">Редактировать</a>
             <form method="POST" action="{{ url_for('expense_category_delete', category_id=category.id) }}" onsubmit="return confirm('Удалить эту категорию?');">
+                {% include "_staff_csrf.html" %}
                 <button class="danger-btn" type="submit">Удалить</button>
             </form>
         </div></td></tr>

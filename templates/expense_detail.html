@@ -24,6 +24,7 @@
         <div class="status-action"><a class="primary-btn" href="{{ url_for('expense_edit', expense_id=expense.id) }}">Редактировать</a></div>
         <div class="status-action">
             <form method="POST" action="{{ url_for('expense_delete', expense_id=expense.id) }}" onsubmit="return confirm('Удалить этот расход?');">
+                {% include "_staff_csrf.html" %}
                 <button class="danger-btn" type="submit">Удалить расход</button>
             </form>
         </div>

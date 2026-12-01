@@ -76,7 +76,7 @@ document.addEventListener('DOMContentLoaded', function () {
         try {
             const response = await fetch(posPage.dataset.loyaltyQuoteUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': posPage.dataset.csrfToken },
                 body: JSON.stringify(payload)
             });
             const result = await response.json();
@@ -285,7 +285,7 @@ document.addEventListener('DOMContentLoaded', function () {
             try {
                 const response = await fetch(posPage.dataset.checkoutUrl, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': posPage.dataset.csrfToken },
                     body: JSON.stringify(payload)
                 });
                 let result = {};

@@ -12,6 +12,7 @@
     </div>
 
     <form class="auth-form" method="POST" action="{{ url_for('category_create') if mode == 'create' else url_for('category_edit', category_id=category.id) }}">
+        {% include "_staff_csrf.html" %}
         <div class="form-group">
             <label for="name">Название категории</label>
             <input id="name" name="name" type="text" value="{{ category_name }}" maxlength="100" required>

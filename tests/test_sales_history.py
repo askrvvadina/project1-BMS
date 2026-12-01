@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.models import (
     Branch,
     BranchInventory,
@@ -140,9 +141,7 @@ class SalesHistoryTests(unittest.TestCase):
 
     def client_for(self, role):
         client = self.app.test_client()
-        with client.session_transaction() as browser_session:
-            browser_session["user_id"] = self.ids[role]
-            browser_session["role"] = role
+        set_staff_session(self.app, client, self.ids[role])
         return client
 
     def make_sale(

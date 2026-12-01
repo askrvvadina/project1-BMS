@@ -12,6 +12,7 @@
     </div>
 
     <form class="auth-form" method="POST" action="{{ url_for('employee_create') if mode == 'create' else url_for('employee_edit', employee_id=employee_id) }}">
+        {% include "_staff_csrf.html" %}
         <div class="form-row">
             <div class="form-group">
                 <label for="full_name">ФИО</label>

@@ -68,6 +68,7 @@ def build_monthly_branch_sales_workbook(report, current_date=None):
     sheet = workbook.active
     sheet.title = "Monthly Report"
     sheet["A1"] = report["branch"]["name"]
+    sheet["A1"].data_type = "s"
     sheet["A1"].font = Font(bold=True, size=14)
     if report.get("is_custom_period"):
         sheet["A2"] = report["period_start"]
@@ -174,7 +175,7 @@ def build_monthly_branch_comparison_workbook(report, current_date=None):
         cell.fill = PatternFill("solid", fgColor="176B45")
 
     for row_number, row in enumerate(report["branch_rows"], start=header_row + 1):
-        sheet.cell(row=row_number, column=1, value=row["branch_name"])
+        sheet.cell(row=row_number, column=1, value=row["branch_name"]).data_type = "s"
         for column, key in enumerate(
             ("target", "actual", "difference", "completion_percentage"),
             start=2,

@@ -69,6 +69,7 @@
         </div>
         <div class="status-action">
             <form method="POST" action="{{ url_for('product_delete', product_id=product.id) }}" onsubmit="return confirm('Удалить этот товар?');">
+                {% include "_staff_csrf.html" %}
                 <button class="danger-btn" type="submit">Удалить товар</button>
             </form>
         </div>

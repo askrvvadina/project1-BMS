@@ -101,6 +101,7 @@
                             {% if (session.get('role') or '').lower() in ['admin', 'manager'] %}
                             <a class="table-link" href="{{ url_for('product_edit', product_id=product.id) }}">Редактировать</a>
                             <form method="POST" action="{{ url_for('product_delete', product_id=product.id) }}" onsubmit="return confirm('Удалить этот товар?');">
+                                {% include "_staff_csrf.html" %}
                                 <button class="danger-btn" type="submit">Удалить</button>
                             </form>
                             {% endif %}

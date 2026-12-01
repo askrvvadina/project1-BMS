@@ -12,6 +12,7 @@
     </div>
 
     <form class="auth-form" method="POST" action="{{ url_for('customer_create') if mode == 'create' else url_for('customer_edit', customer_id=customer_id) }}">
+        {% include "_staff_csrf.html" %}
         <div class="form-group">
             <label for="name">Имя клиента</label>
             <input id="name" name="name" type="text" value="{{ form_data.name }}" maxlength="120" autocomplete="name" required>

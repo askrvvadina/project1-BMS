@@ -84,6 +84,7 @@
                             <a class="table-link" href="{{ url_for('employee_detail', employee_id=employee.id) }}">Просмотр</a>
                             <a class="table-link" href="{{ url_for('employee_edit', employee_id=employee.id) }}">Редактировать</a>
                             <form method="POST" action="{{ url_for('employee_delete', employee_id=employee.id) }}" onsubmit="return confirm('Удалить этого сотрудника?');">
+                                {% include "_staff_csrf.html" %}
                                 <button class="danger-btn" type="submit">Удалить</button>
                             </form>
                         </div>

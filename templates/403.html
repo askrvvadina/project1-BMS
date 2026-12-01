@@ -14,7 +14,7 @@
         </div>
 
         <h2>Доступ запрещён</h2>
-        <p class="auth-subtitle">У вас нет прав для просмотра этой страницы.</p>
+        <p class="auth-subtitle">{{ csrf_error | default('У вас нет прав для просмотра этой страницы.') }}</p>
 
         <div class="status-action">
             <a class="primary-btn" href="{{ url_for('home') }}">Назад на главную</a>

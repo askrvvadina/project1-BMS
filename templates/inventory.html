@@ -27,6 +27,12 @@
         <span>Сейчас выбран филиал:</span>
         <strong>{{ selected_branch.name }}</strong>
     </div>
+    <form method="post" action="{{ url_for('inventory') }}">
+        {% include "_staff_csrf.html" %}
+        <input type="hidden" name="action" value="sync_low_stock">
+        <input type="hidden" name="branch_id" value="{{ selected_branch.id }}">
+        <button class="text-btn" type="submit">Обновить уведомления об остатках</button>
+    </form>
 </section>
 
 <div class="form-row inventory-action-grid">
@@ -36,6 +42,7 @@
         </div>
         {% if branch_inventory_rows %}
         <form class="auth-form" method="POST" action="{{ url_for('inventory') }}">
+            {% include "_staff_csrf.html" %}
             <input type="hidden" name="action" value="movement">
             <input type="hidden" name="branch_id" value="{{ selected_branch.id }}">
             <div class="form-group">
@@ -78,6 +85,7 @@
         </div>
         {% if available_products %}
         <form class="auth-form" method="POST" action="{{ url_for('inventory') }}">
+            {% include "_staff_csrf.html" %}
             <input type="hidden" name="action" value="assign">
             <input type="hidden" name="branch_id" value="{{ selected_branch.id }}">
             <div class="form-group">
@@ -145,6 +153,7 @@
                     <td>{{ item.stock_quantity }}</td>
                     <td>
                         <form class="inventory-threshold-form" method="POST" action="{{ url_for('inventory') }}">
+                            {% include "_staff_csrf.html" %}
                             <input type="hidden" name="action" value="threshold">
                             <input type="hidden" name="branch_id" value="{{ selected_branch.id }}">
                             <input type="hidden" name="product_id" value="{{ item.product_id }}">

@@ -38,7 +38,8 @@
                         ('Клиенты', 'customers'),
                         ('Расходы', 'expenses'),
                         ('Категории расходов', 'expense_categories'),
-                        ('Аналитика филиалов', 'analytics')
+                        ('Аналитика филиалов', 'analytics'),
+                        ('Журнал действий', 'audit_log')
                     ] %}
                 {% elif role == 'manager' %}
                     {% set nav_items = [
@@ -88,9 +89,10 @@
                         <span>Профиль</span>
                     </a>
                 {% endif %}
-                <a class="nav-item footer-item" href="{{ url_for('logout') }}">
-                    <span>Выйти</span>
-                </a>
+                <form method="post" action="{{ url_for('logout') }}">
+                    {% include "_staff_csrf.html" %}
+                    <button class="nav-item footer-item" type="submit">Выйти</button>
+                </form>
             </div>
         </aside>
         {% endif %}

@@ -8,6 +8,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.models import Branch, BranchSalesTarget, Employee, Sale, User
 from app.sales_targets import calculate_target_progress
 
@@ -69,15 +70,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
 
     def client_for(self, key):
         client = self.app.test_client()
-        with client.session_transaction() as test_session:
-            test_session["user_id"] = self.ids[key]
-            test_session["role"] = key
-            if key == "employee":
-                test_session["role"] = "employee"
-            elif key == "unassigned":
-                test_session["role"] = "employee"
-            else:
-                test_session["role"] = key
+        set_staff_session(self.app, client, self.ids[key])
         return client
 
     def test_admin_and_manager_can_see_all_branch_rows(self):
@@ -212,6 +205,22 @@ class BranchAnalyticsPageTests(unittest.TestCase):
             html,
         )
         self.assertNotIn("Share Excel", html)
+
+    def test_xlsx_exports_store_formula_like_branch_names_as_literal_text(self):
+        name = "=1+1"
+        with self.app.app_context():
+            db.session.get(Branch, self.ids["branch_a"]).name = name
+            db.session.commit()
+        client = self.client_for("admin")
+        for branch_id in (self.ids["branch_a"], "all"):
+            with self.subTest(branch_id=branch_id):
+                response = client.get(f"/branch-reports?branch_id={branch_id}&month=2026-06&download=excel")
+                self.assertEqual(response.status_code, 200)
+                sheet = load_workbook(BytesIO(response.data)).active
+                cell = sheet["A6"] if branch_id == "all" else sheet["A1"]
+                self.assertEqual((cell.value, cell.data_type), (name, "s"))
+                self.assertEqual(sheet["B6"].data_type, "n")
+                self.assertEqual(sheet["B6"].number_format, "0.00")
 
     def test_report_has_expected_actions_and_preserves_analytics_filters(self):
         requests = (

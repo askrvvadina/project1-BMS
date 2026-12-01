@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.models import (
     Branch,
     BranchInventory,
@@ -190,9 +191,7 @@ class SalesCheckoutTests(unittest.TestCase):
 
     def client_for(self, username):
         client = self.app.test_client()
-        with client.session_transaction() as session:
-            session["user_id"] = self.ids[username]
-            session["role"] = "employee" if username in {"employee", "unlinked"} else username
+        set_staff_session(self.app, client, self.ids[username])
         return client
 
     def submit(self, client, items, **extra):
@@ -945,9 +944,7 @@ class SalesCheckoutTests(unittest.TestCase):
         self.app.config["PUBLIC_BASE_URL"] = None
         self.app.config["SESSION_COOKIE_SECURE"] = False
         client = self.app.test_client()
-        with client.session_transaction(base_url="http://192.168.1.25:5000") as browser_session:
-            browser_session["user_id"] = self.ids["employee"]
-            browser_session["role"] = "employee"
+        set_staff_session(self.app, client, self.ids["employee"], base_url="http://192.168.1.25:5000")
         with patch("app.discover_local_ipv4") as discover:
             checkout = client.post(
                 "/sales/checkout",

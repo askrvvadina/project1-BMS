@@ -17,6 +17,7 @@
         <p class="auth-subtitle">Войдите, чтобы продолжить работу.</p>
 
         <form class="auth-form" action="{{ url_for('login') }}" method="post">
+            {% include "_staff_csrf.html" %}
             <div class="form-group">
                 <label for="login-identifier">Электронная почта или имя пользователя</label>
                 <input id="login-identifier" name="identifier" type="text" placeholder="Введите почту или имя пользователя" autocomplete="username" required>
@@ -37,10 +38,8 @@
             <button type="submit">Войти</button>
         </form>
 
-        <p class="auth-links">
-            Нет аккаунта?
-            <a href="{{ url_for('register') }}">Зарегистрироваться</a>
-        </p>
+        <p class="auth-links">Доступ для сотрудников выдаёт администратор.</p>
+        <p class="auth-links"><a href="{{ url_for('customer_portal_register') }}">Регистрация клиента</a></p>
     </div>
 </section>
 {% endblock %}

@@ -12,6 +12,7 @@
     </div>
 
     <form class="auth-form" method="POST" action="{{ form_action }}">
+        {% include "_staff_csrf.html" %}
         <div class="form-group">
             <label for="name">Название филиала</label>
             <input id="name" name="name" type="text" value="{{ branch.name if branch else '' }}" required>

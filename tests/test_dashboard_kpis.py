@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app import create_app, db
+from staff_session import set_staff_session
 from app.financial import (
     calculate_category_sales,
     calculate_daily_sales_revenue,
@@ -78,9 +79,7 @@ class DashboardKpiTests(unittest.TestCase):
         client = self.app.test_client()
         if role is None:
             role = "employee" if key.startswith("employee_") else key
-        with client.session_transaction() as browser_session:
-            browser_session["user_id"] = self.ids[key]
-            browser_session["role"] = role
+        set_staff_session(self.app, client, self.ids[key], role=role)
         return client
 
     def add_records(self):

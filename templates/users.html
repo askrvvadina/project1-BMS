@@ -38,6 +38,7 @@
                         <span class="current-admin-label">Не выбран</span>
                         {% endif %}
                         <form class="user-employee-form" method="POST" action="{{ url_for('update_user_employee', user_id=user.id) }}">
+                            {% include "_staff_csrf.html" %}
                             <label class="visually-hidden" for="employee-link-{{ user.id }}">Связанный сотрудник</label>
                             <select id="employee-link-{{ user.id }}" name="employee_id">
                                 <option value="">Не выбран</option>
@@ -63,6 +64,7 @@
                     <td>
                         {% if user.id != current_user_id %}
                         <form method="POST" action="{{ url_for('toggle_user_active', user_id=user.id) }}">
+                            {% include "_staff_csrf.html" %}
                             <button class="toggle-btn {{ 'secondary' if user.is_active else 'primary' }}" type="submit">
                                 {{ 'Деактивировать' if user.is_active else 'Активировать' }}
                             </button>

@@ -11,6 +11,7 @@
         <a class="text-btn" href="{{ url_for('expense_categories') }}">Назад к категориям</a>
     </div>
     <form class="auth-form" method="POST" action="{{ url_for('expense_category_create') if mode == 'create' else url_for('expense_category_edit', category_id=category.id) }}">
+        {% include "_staff_csrf.html" %}
         <div class="form-group">
             <label for="name">Название категории</label>
             <input id="name" name="name" type="text" maxlength="100" value="{{ category_name }}" required>
