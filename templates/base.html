@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}BMS{% endblock %}</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    {% block extra_head %}{% endblock %}
 </head>
 
 <body class="app-shell">
@@ -64,6 +65,9 @@
                     ] %}
                 {% else %}
                     {% set nav_items = [] %}
+                {% endif %}
+                {% if role in ['admin', 'manager'] %}
+                    {% set nav_items = nav_items + [('AI Бизнес-ассистент', 'ai_assistant')] %}
                 {% endif %}
 
                 {% for label, route_name in nav_items %}

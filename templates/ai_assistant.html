@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+
+{% block title %}AI Бизнес-ассистент | BMS{% endblock %}
+{% block page_title %}AI Бизнес-ассистент{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ai_assistant.css') }}">
+<script src="{{ url_for('static', filename='js/ai_assistant.js') }}" defer></script>
+{% endblock %}
+
+{% block content %}
+<section class="panel-card ai-chat" aria-labelledby="ai-chat-title">
+    <header class="panel-header ai-chat-header">
+        <div>
+            <h2 id="ai-chat-title">Аналитика, бизнес-советы и рынок</h2>
+            <p>Отчётный период BMS: {{ start_date.strftime('%d.%m.%Y') }}–{{ end_date.strftime('%d.%m.%Y') }}.</p>
+        </div>
+        <p class="ai-advisory">AI даёт рекомендации. Проверяйте выводы по отчётам BMS перед принятием решений.</p>
+    </header>
+
+    <div class="ai-chat-body">
+        <div class="ai-transcript" role="log" aria-label="Сообщения" tabindex="0">
+            <article class="ai-message">
+                <strong>AI-ассистент</strong>
+                <p>Спросите о показателях BMS, продвижении, ассортименте или тенденциях рынка.</p>
+            </article>
+        </div>
+        <div class="ai-suggestions" role="group" aria-label="Примеры вопросов">
+            {% for question in [
+                'Какой филиал показывает лучшие результаты?',
+                'Какие аксессуары для телефона сейчас в тренде?',
+                'Как привлечь клиентов в магазин с небольшим бюджетом?',
+                'Какие идеи помогут вырастить розничный бизнес за три месяца?'
+            ] %}
+            <button type="button" class="secondary-btn" data-question="{{ question }}">{{ question }}</button>
+            {% endfor %}
+        </div>
+        <p class="ai-loading" role="status" hidden>Gemini готовит ответ…</p>
+        <p class="ai-error" role="alert" hidden></p>
+    </div>
+
+    <form id="ai-question-form" action="{{ url_for('ai_assistant') }}" method="post" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="ai-question">Ваш вопрос</label>
+        <div class="ai-compose">
+            <textarea id="ai-question" name="question" rows="2" required maxlength="{{ max_question_chars }}"
+                aria-describedby="ai-question-hint" placeholder="Например, как менялись продажи в этом месяце?"></textarea>
+            <button class="primary-btn" type="submit">Отправить</button>
+        </div>
+        <p id="ai-question-hint">Gemini получает ваш вопрос, недавние реплики и сводные данные доступных вам филиалов. Не вводите персональные данные или пароли.</p>
+    </form>
+</section>
+{% endblock %}

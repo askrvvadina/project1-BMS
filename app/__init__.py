@@ -209,6 +209,9 @@ def create_app(config=None):
         return render_template("403.html", requested_path=request.path), 403
 
     from app import models
+    from app.ai_assistant import register_ai_assistant
+
+    register_ai_assistant(app)
 
     dummy_customer_password_hash = generate_password_hash(
         secrets.token_urlsafe(32)
