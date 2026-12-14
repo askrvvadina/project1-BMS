@@ -1,6 +1,7 @@
 import os
 import secrets
 import unittest
+from uuid import uuid4
 from datetime import date
 from unittest.mock import patch
 
@@ -245,6 +246,7 @@ class StaffAuthTests(unittest.TestCase):
                 self.assertEqual(self.client.get("/branch-reports").status_code, 403)
                 self.assertEqual(self.client.get("/profile").status_code, 200)
                 response = self.client.post("/sales/checkout", json={
+                    "operation_id": str(uuid4()),
                     "items": [{"product_id": 1, "quantity": 1}], "payment_method": "cash", "branch_id": branch_id,
                 })
                 self.assertEqual(response.status_code, 400)

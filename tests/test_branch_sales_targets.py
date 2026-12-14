@@ -8,6 +8,7 @@ from pathlib import Path
 from sqlalchemy.exc import IntegrityError
 
 from app import create_app, db
+from app.reporting_dates import business_today
 from app.models import Branch, BranchSalesTarget, User
 from app.sales_targets import (
     DEFAULT_DAILY_TARGET,
@@ -81,7 +82,7 @@ class BranchSalesTargetTests(unittest.TestCase):
                 actor,
             )
             self.assertEqual(targets.daily_target, Decimal("20000.12"))
-            current_month = date.today()
+            current_month = business_today()
             self.assertEqual(
                 targets.monthly_target,
                 calculate_monthly_sales_target(

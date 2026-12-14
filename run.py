@@ -4,5 +4,6 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    is_development = app.config.get("ENVIRONMENT") != "production"
-    app.run(host="0.0.0.0" if is_development else "127.0.0.1", port=5000, debug=False, use_reloader=False)
+    if app.config["ENVIRONMENT"] == "production":
+        raise SystemExit("Start production with Waitress and wsgi:app.")
+    app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)

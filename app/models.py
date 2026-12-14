@@ -216,6 +216,8 @@ class Customer(db.Model):
     __tablename__ = "customers"
     __table_args__ = (
         db.UniqueConstraint("phone", name="uq_customers_phone"),
+        db.Index("uq_customers_portal_session_version", "portal_session_version", unique=True),
+        db.Index("ix_customers_name", "name"),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -223,6 +225,7 @@ class Customer(db.Model):
     phone = db.Column(db.String(30))
     email = db.Column(db.String(120))
     password_hash = db.Column(db.String(255))
+    portal_session_version = db.Column(db.String(32), nullable=False, default=lambda: token_hex(16))
     registration_date = db.Column(db.Date, nullable=False)
     sales = db.relationship(
         "Sale",
@@ -347,6 +350,11 @@ event.listen(
 
 class Sale(db.Model):
     __tablename__ = "sales"
+    __table_args__ = (
+        db.Index("uq_sales_checkout_operation", "checkout_operation_id", unique=True),
+        db.Index("ix_sales_created_at", "created_at", "id", "total_amount", "discount"),
+        db.Index("ix_sales_branch_created_at", "branch_id", "created_at", "id", "total_amount", "discount"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -367,6 +375,9 @@ class Sale(db.Model):
     discount = db.Column(db.Numeric(10, 2), nullable=True)
     payment_method = db.Column(db.String(30), nullable=False)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    checkout_operation_id = db.Column(db.String(36))
+    checkout_fingerprint = db.Column(db.String(64))
+    checkout_result = db.Column(db.JSON(none_as_null=True))
     created_by_user_id = db.Column(
         db.Integer,
         db.ForeignKey("users.id"),
@@ -392,6 +403,7 @@ class Sale(db.Model):
 
 class SaleItem(db.Model):
     __tablename__ = "sale_items"
+    __table_args__ = (db.Index("ix_sale_items_sale_id", "sale_id"),)
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -550,6 +562,10 @@ class ExpenseCategory(db.Model):
 
 class Expense(db.Model):
     __tablename__ = "expenses"
+    __table_args__ = (
+        db.Index("ix_expenses_date", "date"),
+        db.Index("ix_expenses_branch_date", "branch_id", "date"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -578,6 +594,37 @@ class Expense(db.Model):
 
 
 ACTIVE_NOTIFICATION_EVENT = text("event_key IS NOT NULL AND resolved_at IS NULL")
+
+
+class AIConversation(db.Model):
+    __tablename__ = "ai_conversations"
+    __table_args__ = (db.Index("ix_ai_conversations_scope", "user_id", "role", "branch_id", "updated_at"),)
+
+    id = db.Column(db.String(32), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    role = db.Column(db.String(20), nullable=False)
+    # Access is bound to the original branch ID even if that branch is removed.
+    branch_id = db.Column(db.Integer, nullable=True)
+    title = db.Column(db.String(100), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False)
+    updated_at = db.Column(db.DateTime, nullable=False)
+
+
+class AIMessage(db.Model):
+    __tablename__ = "ai_messages"
+    __table_args__ = (
+        db.UniqueConstraint("conversation_id", "request_id", "role", name="uq_ai_message_request_role"),
+        db.CheckConstraint("role IN ('user', 'assistant')", name="ck_ai_message_role"),
+        db.Index("ix_ai_messages_conversation_order", "conversation_id", "id"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    conversation_id = db.Column(db.String(32), db.ForeignKey("ai_conversations.id", ondelete="CASCADE"), nullable=False)
+    request_id = db.Column(db.String(32), nullable=False)
+    role = db.Column(db.String(12), nullable=False)
+    content = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False)
+    details = db.Column(db.JSON(none_as_null=True))
 
 
 class Notification(db.Model):

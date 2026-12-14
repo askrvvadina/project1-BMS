@@ -1,11 +1,12 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 from flask import current_app, request
 from sqlalchemy import and_, func, or_
 
 from app import db
-from app.models import AuditLog, Branch
+from app.models import AuditLog, Branch, User
+from app.reporting_dates import utc_midnight
 
 
 ACTIONS = {
@@ -111,6 +112,33 @@ def _positive_id(value):
     return number if 0 < number <= 2**63 - 1 else None
 
 
+def recent_business_actions(actor, branch_id, assigned_branch_id=None):
+    role = actor.role.lower()
+    query = db.session.query(
+        AuditLog, Branch.name, User.username,
+    ).outerjoin(Branch, AuditLog.branch_id == Branch.id).outerjoin(User, AuditLog.user_id == User.id)
+    if role == "admin":
+        query = query.filter(AuditLog.action.in_(ACTIONS))
+    else:
+        query = query.filter(AuditLog.action.in_(
+            action for action in ACTIONS if action.startswith(("sale_", "inventory_", "product_", "expense_", "branch_target_"))
+        ), AuditLog.branch_id.is_not(None))
+        if role == "employee":
+            query = query.filter(or_(AuditLog.actor_user_id == actor.id, and_(
+                AuditLog.actor_name.is_(None), AuditLog.user_id == actor.id,
+            )))
+    if branch_id is not None:
+        query = query.filter(AuditLog.branch_id == branch_id)
+    if assigned_branch_id is not None and assigned_branch_id != branch_id:
+        query = query.filter(AuditLog.branch_id == assigned_branch_id)
+    return [{
+        "description": entry.description or ACTIONS[entry.action],
+        "actor": entry.actor_name or username or f"Пользователь #{entry.user_id}",
+        "branch": branch_name or (f"Филиал #{entry.branch_id}" if entry.branch_id else "—"),
+        "created_at": entry.created_at,
+    } for entry, branch_name, username in query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(5)]
+
+
 def audit_page(args):
     filters = {field: args.get(field, "").strip() for field in ("date_from", "date_to", "user_id", "action", "branch_id")}
     date_from, date_to = (_date_filter(filters[field]) for field in ("date_from", "date_to"))
@@ -123,9 +151,10 @@ def audit_page(args):
         error = "Укажите корректный диапазон дат."
         query = query.filter(db.false())
     if date_from and date_from > date.min:
-        query = query.filter(AuditLog.created_at > datetime.combine(date_from - timedelta(days=1), time.max))
-    if date_to:
-        query = query.filter(AuditLog.created_at <= datetime.combine(date_to, time.max))
+        # SQLite audit rows can use whole seconds or include fractional seconds.
+        query = query.filter(AuditLog.created_at >= utc_midnight(date_from).isoformat(" ", timespec="seconds"))
+    if date_to and date_to < date.max:
+        query = query.filter(AuditLog.created_at < utc_midnight(date_to + timedelta(days=1)).isoformat(" ", timespec="seconds"))
     if filters["user_id"]:
         query = query.filter(or_(AuditLog.actor_user_id == user_id, and_(
             AuditLog.actor_name.is_(None), AuditLog.user_id == user_id,

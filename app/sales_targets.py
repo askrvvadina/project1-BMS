@@ -1,5 +1,5 @@
 import calendar
-from datetime import date, timedelta
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy.exc import IntegrityError
@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from app import db
 from app.audit import add_audit
 from app.models import Branch, BranchSalesTarget, User
+from app.reporting_dates import business_today
 
 DEFAULT_DAILY_TARGET = Decimal("15000.00")
 DEFAULT_MONTHLY_TARGET = Decimal("450000.00")
@@ -98,10 +99,9 @@ def calculate_target_progress(target, actual_revenue):
 
 def calculate_branch_target_progress(branch_ids, current_date=None):
     """Calculate current-day and current-month progress for an authorized scope."""
-    from datetime import date
-    from app.financial import calculate_branch_performance, calculate_daily_sales_revenue
+    from app.financial import calculate_branch_performance, calculate_daily_sales_charts_by_branch
 
-    current_date = current_date or date.today()
+    current_date = current_date or business_today()
     month_start = current_date.replace(day=1)
     days_in_month = calendar_days_in_month(current_date.year, current_date.month)
     if branch_ids is None or not branch_ids:
@@ -128,9 +128,11 @@ def calculate_branch_target_progress(branch_ids, current_date=None):
         BranchSalesTarget.branch_id.in_(branch_ids)
     ).all()
     targets_by_branch_id = {targets.branch_id: targets for targets in target_rows}
+    branches = Branch.query.filter(Branch.id.in_(branch_ids)).order_by(Branch.name.asc()).all()
+    trends = calculate_daily_sales_charts_by_branch([branch.id for branch in branches], month_start, current_date)
 
     results = []
-    for branch in Branch.query.filter(Branch.id.in_(branch_ids)).order_by(Branch.name.asc()).all():
+    for branch in branches:
         targets = targets_by_branch_id.get(branch.id)
         if targets is None:
             daily_target = DEFAULT_DAILY_TARGET
@@ -145,7 +147,7 @@ def calculate_branch_target_progress(branch_ids, current_date=None):
         monthly_progress = calculate_target_progress(monthly_target, monthly_actual)
         remaining_target = max(monthly_target - monthly_actual, Decimal("0.00"))
         required_daily = calculate_required_daily_sales(monthly_target, monthly_actual, current_date)
-        trend = calculate_daily_sales_revenue(month_start, current_date, branch_id=branch.id)
+        trend = trends[branch.id]
         cumulative_actual = Decimal("0.00")
         actual_trend = []
         planned_trend = []
@@ -209,11 +211,8 @@ def update_branch_sales_targets(branch_id, daily_target, monthly_target=None, ac
         db.session.add(targets)
     targets.daily_target = daily_target
     # Keep the legacy column synchronized, but never use it for calculations.
-    targets.monthly_target = calculate_monthly_sales_target(
-        daily_target,
-        date.today().year,
-        date.today().month,
-    )
+    today = business_today()
+    targets.monthly_target = calculate_monthly_sales_target(daily_target, today.year, today.month)
     if old_daily_target != daily_target:
         db.session.flush()
         add_audit(actor, "branch_target_changed", "branch_sales_target", targets.id, branch_id=branch.id,

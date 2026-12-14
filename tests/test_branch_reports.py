@@ -57,7 +57,7 @@ class MonthlyBranchSalesReportTests(unittest.TestCase):
                     total_amount=Decimal("100.00"),
                     discount=Decimal("0.00"),
                     payment_method="cash",
-                    created_at=datetime(2026, 5, 31, 23, 59),
+                    created_at=datetime(2026, 5, 31, 17, 59),
                 ),
                 Sale(
                     branch_id=self.branch_id,
@@ -127,7 +127,7 @@ class MonthlyBranchSalesReportTests(unittest.TestCase):
                     total_amount=Decimal("15.00"),
                     discount=Decimal("0.00"),
                     payment_method="cash",
-                    created_at=datetime(2026, 6, 30, 23, 59, 59),
+                    created_at=datetime(2026, 6, 30, 17, 59, 59),
                 ),
             ])
             db.session.commit()
@@ -292,7 +292,7 @@ class MonthlyBranchSalesReportTests(unittest.TestCase):
                     total_amount=Decimal("10.00"),
                     discount=Decimal("2.00"),
                     payment_method="cash",
-                    created_at=datetime(2026, 6, 30, 23, 59, 59),
+                    created_at=datetime(2026, 6, 30, 17, 59, 59),
                 ),
                 Sale(
                     branch_id=self.branch_id,

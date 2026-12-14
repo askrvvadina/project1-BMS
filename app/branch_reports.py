@@ -1,12 +1,13 @@
 import calendar
 from io import BytesIO
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from app.financial import calculate_branch_performance, calculate_period_sales_revenue
+from app.reporting_dates import business_today, validate_reporting_period
 from app.sales_targets import (
     DEFAULT_DAILY_TARGET,
     calculate_monthly_sales_target,
@@ -14,7 +15,6 @@ from app.sales_targets import (
 )
 
 ZERO = Decimal("0.00")
-MAX_REPORT_PERIOD_DAYS = 366
 
 
 def _monthly_totals(monthly_target, monthly_actual):
@@ -33,17 +33,13 @@ def resolve_report_period(year, month, start_date=None, end_date=None):
     if start_date is None and end_date is None:
         period_start = date(year, month, 1)
         period_end = date(year, month, calendar.monthrange(year, month)[1])
+        validate_reporting_period(period_start, period_end)
         return period_start, period_end, False
     if not isinstance(start_date, date) or isinstance(start_date, datetime):
         raise ValueError("Start date must be a date.")
     if not isinstance(end_date, date) or isinstance(end_date, datetime):
         raise ValueError("End date must be a date.")
-    if start_date > end_date:
-        raise ValueError("Start date must be on or before end date.")
-    if (end_date - start_date).days + 1 > MAX_REPORT_PERIOD_DAYS:
-        raise ValueError(
-            f"Date range cannot exceed {MAX_REPORT_PERIOD_DAYS} days."
-        )
+    validate_reporting_period(start_date, end_date)
     return start_date, end_date, True
 
 
@@ -63,7 +59,7 @@ def _period_target(daily_target, period_start, period_end):
 
 def build_monthly_branch_sales_workbook(report, current_date=None):
     """Serialize report data as a formatted Excel workbook."""
-    current_date = current_date or date.today()
+    current_date = current_date or business_today()
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Monthly Report"
@@ -137,7 +133,7 @@ def build_monthly_branch_sales_workbook(report, current_date=None):
 
 def build_monthly_branch_comparison_workbook(report, current_date=None):
     """Serialize a network comparison as a formatted Excel workbook."""
-    current_date = current_date or date.today()
+    current_date = current_date or business_today()
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Branch Comparison"
@@ -225,7 +221,7 @@ def calculate_monthly_branch_sales_comparison(
     if isinstance(month, bool) or not isinstance(month, int) or not 1 <= month <= 12:
         raise ValueError("Month must be between 1 and 12.")
     if reporting_date is None:
-        reporting_date = date.today()
+        reporting_date = business_today()
     if not isinstance(reporting_date, date) or isinstance(reporting_date, datetime):
         raise ValueError("Reporting date must be a date.")
     period_start, period_end, is_custom_period = resolve_report_period(
@@ -254,6 +250,25 @@ def calculate_monthly_branch_sales_comparison(
             for row in performance
         }
 
+    branch_rows, network_totals = summarize_branch_targets(
+        branches, targets_by_branch_id, actual_by_branch_id, period_start, period_end,
+    )
+    return {
+        "year": year,
+        "month": month,
+        "reporting_date": reporting_date,
+        "period_start": period_start,
+        "period_end": period_end,
+        "is_custom_period": is_custom_period,
+        "target_basis": "current_daily_target_applied_to_requested_month",
+        "branch_rows": branch_rows,
+        "total_label": "Network Total",
+        "network_totals": network_totals,
+    }
+
+
+def summarize_branch_targets(branches, targets_by_branch_id, actual_by_branch_id, period_start, period_end):
+    """Summarize already-authorized branch figures without re-querying them."""
     branch_rows = []
     for branch in branches:
         target_record = targets_by_branch_id.get(branch.id)
@@ -278,18 +293,7 @@ def calculate_monthly_branch_sales_comparison(
     total_actual = sum(
         (row["actual"] for row in branch_rows), ZERO
     ).quantize(Decimal("0.01"))
-    return {
-        "year": year,
-        "month": month,
-        "reporting_date": reporting_date,
-        "period_start": period_start,
-        "period_end": period_end,
-        "is_custom_period": is_custom_period,
-        "target_basis": "current_daily_target_applied_to_requested_month",
-        "branch_rows": branch_rows,
-        "total_label": "Network Total",
-        "network_totals": _monthly_totals(total_target, total_actual),
-    }
+    return branch_rows, _monthly_totals(total_target, total_actual)
 
 
 def calculate_monthly_branch_sales_report(
@@ -308,7 +312,7 @@ def calculate_monthly_branch_sales_report(
     if isinstance(month, bool) or not isinstance(month, int) or not 1 <= month <= 12:
         raise ValueError("Month must be between 1 and 12.")
     if reporting_date is None:
-        reporting_date = date.today()
+        reporting_date = business_today()
     if not isinstance(reporting_date, date) or isinstance(reporting_date, datetime):
         raise ValueError("Reporting date must be a date.")
     period_start, period_end, is_custom_period = resolve_report_period(
@@ -333,11 +337,7 @@ def calculate_monthly_branch_sales_report(
     actual_by_date = {}
     if elapsed_end >= period_start:
         period_values = calculate_period_sales_revenue(
-            models.Sale.created_at,
-            "%Y-%m-%d",
-            datetime.combine(period_start, time.min),
-            datetime.combine(elapsed_end + timedelta(days=1), time.min),
-            branch.id,
+            "%Y-%m-%d", period_start, elapsed_end, branch.id,
         )
         actual_by_date = {
             date.fromisoformat(day): amount.quantize(Decimal("0.01"))

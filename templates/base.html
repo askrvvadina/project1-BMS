@@ -30,7 +30,6 @@
                         ('Пользователи', 'users'),
                         ('Филиалы', 'branches'),
                         ('Сотрудники', 'employees'),
-                        ('Смены', 'shifts'),
                         ('Товары', 'products'),
                         ('Категории', 'categories'),
                         ('Склад', 'inventory'),
@@ -45,7 +44,6 @@
                     {% set nav_items = [
                         ('Главная', 'home'),
                         ('Сотрудники', 'employees'),
-                        ('Смены', 'shifts'),
                         ('Товары', 'products'),
                         ('Категории', 'categories'),
                         ('Склад', 'inventory'),
@@ -68,12 +66,12 @@
                     {% set nav_items = [] %}
                 {% endif %}
                 {% if role in ['admin', 'manager'] %}
-                    {% set nav_items = nav_items + [('AI Бизнес-ассистент', 'ai_assistant')] %}
+                    {% set nav_items = nav_items + [('Бизнес-ассистент', 'ai_assistant')] %}
                 {% endif %}
 
                 {% for label, route_name in nav_items %}
                     {% set href = url_for(route_name) %}
-                    <a class="nav-item {{ 'active' if request.path == href else '' }}" href="{{ href }}">
+                    <a class="nav-item {{ 'active' if request.path == href else '' }}" href="{{ href }}"{% if request.path == href %} aria-current="page"{% endif %}>
                         <span>{{ label }}</span>
                     </a>
                 {% endfor %}
@@ -100,7 +98,7 @@
         <div class="main-panel">
             {% if not is_auth_page %}
             <header class="topbar">
-                <button class="sidebar-toggle" id="sidebarToggle" type="button" aria-label="Переключить боковую панель" aria-expanded="false">
+                <button class="sidebar-toggle" id="sidebarToggle" type="button" aria-label="Меню" aria-controls="sidebar" aria-expanded="false">
                 </button>
 
                 <div class="topbar-spacer"></div>

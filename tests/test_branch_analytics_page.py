@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -8,6 +8,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app import create_app, db
+from app.reporting_dates import business_today
 from staff_session import set_staff_session
 from app.models import Branch, BranchSalesTarget, Employee, Sale, User
 from app.sales_targets import calculate_target_progress
@@ -171,7 +172,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
                 total_amount=Decimal("100.00"),
                 discount=Decimal("15.00"),
                 payment_method="cash",
-                created_at=datetime.now(),
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None),
             ))
             db.session.commit()
 
@@ -190,15 +191,15 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         self.assertIn("2026-06-30", html)
         self.assertIn("55.00", html)
         self.assertIn("Для прошлого месяца применена текущая дневная цель филиала.", html)
-        self.assertIn("<th>Date</th>", html)
-        self.assertIn("<th>Completion %</th>", html)
+        self.assertIn("<th>Дата</th>", html)
+        self.assertIn("<th>Выполнение, %</th>", html)
         self.assertIn(
             f'href="/branch-reports?branch_id={self.ids["branch_b"]}'
             '&amp;month=2026-06&amp;download=excel" '
             f'download="branch-report-{self.ids["branch_b"]}-2026-06.xlsx"',
             html,
         )
-        self.assertEqual(html.count(">Download Excel</a>"), 1)
+        self.assertEqual(html.count(">Скачать Excel</a>"), 1)
         self.assertEqual(html.count(">Открыть WhatsApp Web</a>"), 1)
         self.assertIn(
             'href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer"',
@@ -234,7 +235,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
                 response = self.client_for("manager").get(request_path)
                 html = response.get_data(as_text=True)
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(html.count(">Download Excel</a>"), 1)
+                self.assertEqual(html.count(">Скачать Excel</a>"), 1)
                 self.assertEqual(html.count(">Открыть WhatsApp Web</a>"), 1)
                 self.assertNotIn("Share Excel", html)
                 self.assertNotIn("branchReportShare", html)
@@ -272,8 +273,8 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         self.assertIn('value="all" selected', html)
         self.assertIn("Alpha Analytics", html)
         self.assertIn("Beta Analytics", html)
-        self.assertIn("Monthly Actual", html)
-        self.assertIn("Network Total", html)
+        self.assertIn("Факт за месяц", html)
+        self.assertIn("Итого по доступным филиалам", html)
         self.assertIn(
             'href="/branch-reports?branch_id=all&amp;month=2026-06&amp;download=excel"',
             html,
@@ -432,7 +433,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
             f"/branch-reports?branch_id={self.ids['branch_a']}&month=2026-06"
         )
         invalid_ranges = (
-            ("start_date=2026-02-30&end_date=2026-03-01", "корректные даты"),
+            ("start_date=2026-02-30&end_date=2026-03-01", "корректную начальную дату"),
             ("start_date=2026-06-12&end_date=2026-06-10", "не может быть позже"),
             ("start_date=2024-01-01&end_date=2025-01-01", "не может превышать 366 дней"),
             ("start_date=2026-06-10", "Укажите обе даты периода"),
@@ -462,7 +463,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         response = self.client_for("admin").get(
             f"/branch-reports?branch_id={self.ids['branch_a']}"
         )
-        today = date.today()
+        today = business_today()
         html = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 200)
         self.assertIn(
@@ -554,7 +555,7 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         self.assertEqual(sheet.cell(row=totals_row, column=5).number_format, "0.00%")
 
     def test_monthly_report_excel_keeps_zero_visible_and_future_cells_blank(self):
-        current_month = date.today().strftime("%Y-%m")
+        current_month = business_today().strftime("%Y-%m")
         response = self.client_for("admin").get(
             f"/branch-reports?branch_id={self.ids['branch_a']}"
             f"&month={current_month}&download=excel"
@@ -566,8 +567,8 @@ class BranchAnalyticsPageTests(unittest.TestCase):
         first_day_row = 6
         self.assertEqual(sheet.cell(row=first_day_row, column=3).value, 0)
         self.assertEqual(sheet.cell(row=first_day_row, column=2).value, 15000)
-        if date.today().day < 31:
-            future_row = 5 + date.today().day + 1
+        if business_today().day < 31:
+            future_row = 5 + business_today().day + 1
             self.assertIsNone(sheet.cell(row=future_row, column=3).value)
             self.assertIsNone(sheet.cell(row=future_row, column=4).value)
             self.assertIsNone(sheet.cell(row=future_row, column=5).value)

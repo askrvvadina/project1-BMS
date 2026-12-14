@@ -1,18 +1,24 @@
 import json
 import os
 import re
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date, datetime, time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from google.genai import errors, types
+from werkzeug.security import generate_password_hash
 
 from app import create_app, db
-from staff_session import set_staff_session
+from staff_session import set_staff_session, staff_form_token
 from app.ai_context import build_ai_context
-from app.models import Branch, BranchInventory, Category, Employee, Expense, ExpenseCategory, Product, Sale, User
+from app.models import AIConversation, AIMessage, Branch, BranchInventory, Category, Employee, Expense, ExpenseCategory, Product, Sale, User
 
 
 class AiAssistantTests(unittest.TestCase):
@@ -23,13 +29,14 @@ class AiAssistantTests(unittest.TestCase):
             "SQLALCHEMY_DATABASE_URI": "sqlite://",
         })
         self.client = self.app.test_client()
+        self.chat_by_token = {}
         self.today = date(2026, 6, 15)
         self.gemini = Mock()
         self.answer = "Выручка за период.\n\n- Проверьте отчёт BMS."
         self.gemini.models.generate_content.return_value = SimpleNamespace(text=self.answer + "\n[[BMS]]")
         self.create_client = self.enterContext(patch("app.ai_service._create_client", return_value=self.gemini))
         self.enterContext(patch.dict(os.environ, {"GEMINI_API_KEY": "mock-gemini-secret"}, clear=True))
-        self.enterContext(patch("app.ai_assistant.date")).today.return_value = self.today
+        self.enterContext(patch("app.ai_assistant.business_today", return_value=self.today))
 
         with self.app.app_context():
             self.addCleanup(db.engine.dispose)
@@ -95,9 +102,19 @@ class AiAssistantTests(unittest.TestCase):
         self.login_as(name)
         page = self.client.get("/ai-assistant")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("AI Бизнес-ассистент", page.get_data(as_text=True))
+        self.assertIn("Бизнес-ассистент", page.get_data(as_text=True))
         self.assertEqual(page.headers["Cache-Control"], "no-store")
-        return self.ai_form_token(page)
+        token = self.ai_form_token(page)
+        self.new_conversation(token)
+        return token
+
+    def new_conversation(self, token):
+        chat_id = uuid4().hex
+        response = self.client.post("/ai-assistant/conversations", json={"id": chat_id},
+                                    headers={"X-CSRF-Token": token})
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        self.chat_by_token[token] = chat_id
+        return chat_id
 
     @staticmethod
     def ai_form_token(page):
@@ -106,7 +123,8 @@ class AiAssistantTests(unittest.TestCase):
 
     def ask(self, token, question="Сравни продажи.", **extra):
         return self.client.post(
-            "/ai-assistant", json={"question": question, **extra}, headers={"X-CSRF-Token": token},
+            "/ai-assistant", json={"question": question, "conversation_id": self.chat_by_token.get(token),
+                                   "request_id": uuid4().hex, **extra}, headers={"X-CSRF-Token": token},
         )
 
     def gemini_prompt(self):
@@ -133,7 +151,7 @@ class AiAssistantTests(unittest.TestCase):
 
     def test_assigned_manager_cannot_expand_branch_scope(self):
         token = self.open_chat("manager")
-        response = self.ask(token, "Покажи все филиалы", branch_id=self.bravo_id, scope="network")
+        response = self.ask(token, "Сравни все филиалы с предыдущим периодом", branch_id=self.bravo_id, scope="network")
         self.assertEqual(response.status_code, 200)
         context = self.gemini_prompt()["business_context"]
         self.assertEqual(context["scope"]["branch_name"], "Alpha")
@@ -242,17 +260,19 @@ class AiAssistantTests(unittest.TestCase):
             self.assertNotIn("Untrusted prior messages", json.dumps(prompt))
             self.assertEqual(prompt["question"], question)
 
-    def test_general_advice_receives_context_but_does_not_display_metrics_or_search(self):
+    def test_general_advice_skips_context_lookup_and_provider_payload(self):
         token = self.open_chat("admin")
         self.gemini.models.generate_content.return_value = SimpleNamespace(text="Проверьте два рекламных канала.")
         with patch.dict(os.environ, {"TAVILY_API_KEY": "mock-tavily-key"}), \
-                patch("app.ai_assistant.search_market") as search:
+                patch("app.ai_assistant.search_market") as search, \
+                patch("app.ai_assistant.build_ai_context") as build_context:
             result = self.ask(token, "Как привлечь клиентов в магазин с небольшим бюджетом?")
         self.assertEqual(result.json, {
             "answer": "Проверьте два рекламных канала.", "basis": ["general"],
             "web_status": "not_requested", "sources": [],
         })
-        self.assertEqual(self.gemini_prompt()["business_context"]["sales"]["paid_revenue"], "900.00")
+        self.assertEqual(self.gemini_prompt(), {"question": "Как привлечь клиентов в магазин с небольшим бюджетом?"})
+        build_context.assert_not_called()
         search.assert_not_called()
         self.gemini.models.generate_content.assert_called_once()
 
@@ -265,6 +285,7 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(result.json["basis"], ["bms", "general"])
         context = self.gemini_prompt()["business_context"]
         self.assertEqual(context["sales"]["paid_revenue"], "100.00")
+        self.assertEqual(set(context), {"date_range", "scope", "sales", "branch_comparisons"})
         self.assertEqual([row["branch_name"] for row in context["branch_comparisons"]], ["Alpha"])
         self.assertNotIn("Bravo", json.dumps(context))
         instructions = self.gemini.models.generate_content.call_args.kwargs["config"]["system_instruction"]
@@ -293,7 +314,7 @@ class AiAssistantTests(unittest.TestCase):
             result = self.ask(
                 token,
                 "Сравни наши остатки с тем, какие аксессуары для телефона сейчас в тренде в Бишкеке. "
-                "Частная заметка Alpha, выручка 123456, client@private.test, пароль private-value.",
+                "Частная заметка Alpha, 123456, client@private.test, private-value.",
             )
         self.assertEqual(result.status_code, 200)
         request = open_request.call_args.args[0]
@@ -306,8 +327,11 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(open_request.call_args.kwargs["timeout"], 5)
         self.assertEqual(params["search_depth"], "basic")
         self.assertFalse(params["auto_parameters"])
+        for private_text in ("Alpha", "123456", "private.test", "private-value", "mock-gemini-secret"):
+            self.assertNotIn(private_text, request.data.decode())
         prompt = self.gemini_prompt()
         self.assertEqual(prompt["business_context"]["scope"]["branch_name"], "Alpha")
+        self.assertEqual(set(prompt["business_context"]), {"date_range", "scope", "inventory"})
         self.assertEqual(prompt["web_status"], "researched")
         self.assertEqual(prompt["web_evidence"], [
             {"id": 1, "title": good["title"], "snippet": good["content"], "published_date": "2026-06-02",
@@ -355,7 +379,7 @@ class AiAssistantTests(unittest.TestCase):
         prompt = self.gemini_prompt()
         self.assertIn("чехлов", prompt["history"][-1]["answer"])
         self.assertEqual(prompt["web_evidence"][0]["title"], accessory["title"])
-        self.assertIn("business_context", prompt)
+        self.assertNotIn("business_context", prompt)
 
     def test_answer_markers_are_cleaned_and_citations_match_the_filtered_source_list(self):
         token = self.open_chat("admin")
@@ -392,7 +416,7 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual([source["title"] for source in self.gemini_prompt()["web_evidence"]],
                          [evidence[3]["title"], evidence[1]["title"]])
 
-    def test_first_day_and_topic_changes_use_the_existing_context_and_relevance_instructions(self):
+    def test_first_day_internal_context_is_not_carried_into_a_new_general_topic(self):
         first_day = date(2026, 6, 1)
         with self.app.app_context():
             alpha = Branch.query.filter_by(name="Alpha").one()
@@ -406,8 +430,7 @@ class AiAssistantTests(unittest.TestCase):
             SimpleNamespace(text="Сегодняшние данные предварительные. 31 мая выручка была 50 сом.\n[[BMS]]"),
             SimpleNamespace(text="Снимите короткое видео с демонстрацией чехла.\n[[ADVICE]]"),
         ]
-        with patch("app.ai_assistant.date") as assistant_date:
-            assistant_date.today.return_value = first_day
+        with patch("app.ai_assistant.business_today", return_value=first_day):
             token = self.open_chat("manager")
             analytics = self.ask(token, "Как идут продажи в этом месяце?")
             promotion = self.ask(token, "Как продвигать чехлы для телефонов в Instagram?")
@@ -420,11 +443,12 @@ class AiAssistantTests(unittest.TestCase):
         self.assertIn("по одному неполному торговому дню", instructions)
         self.assertIn("предыдущий завершённый период в previous_period", instructions)
         self.assertIn("Статистика российского рынка и международные тренды не подтверждают спрос в Бишкеке", instructions)
-        context = self.gemini_prompt()["business_context"]
+        context = json.loads(self.gemini.models.generate_content.call_args_list[0].kwargs["contents"])["business_context"]
         self.assertEqual(context["date_range"]["inclusive_days"], 1)
         self.assertEqual(context["previous_period"]["date_range"]["end"], "2026-05-31")
         self.assertEqual(context["previous_period"]["paid_revenue"], "50.00")
-        self.assertIn("Office Mouse", json.dumps(context))
+        self.assertNotIn("Office Mouse", json.dumps(context))
+        self.assertEqual(self.gemini_prompt(), {"question": "Как продвигать чехлы для телефонов в Instagram?"})
         self.assertEqual(promotion.json["basis"], ["general"])
         self.assertNotIn("Office Mouse", promotion.json["answer"])
 
@@ -475,10 +499,10 @@ class AiAssistantTests(unittest.TestCase):
             "Международный отчёт показывает рост спроса на аксессуары MagSafe [[1]].",
             "В Бишкеке чехлы есть в продаже [[1]]. Проверьте спрос пробной партией.\n[[ADVICE]]",
             "У Alpha оплаченная выручка 100 сом. Испытайте наборы.\n[[BMS]] [[ADVICE]]",
-            "Начните с выручки 100 сом за отчётный период и запустите два теста.\n[[BMS]] [[ADVICE]]",
+            "Запустите два теста продвижения.\n[[ADVICE]]",
             "У Alpha есть дефицитные позиции. Проверьте запас.\n[[BMS]] [[ADVICE]]",
             "В доступной сводке один филиал, Alpha.\n[[BMS]]",
-            "\x60recorded_expenses\x60: 10 сом. Операционная прибыль: 90 сом. [] [[999]]\n[[BMS]]",
+            "\x60recorded_expenses\x60: 10 сом. [] [[999]]\n[[BMS]]",
         ]
         international = {
             "title": "International MagSafe demand report", "url": "https://example.org/global",
@@ -507,20 +531,25 @@ class AiAssistantTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     prompt = self.gemini_prompt()
                     self.assertEqual(prompt["question"], question)
-                    context = prompt["business_context"]
-                    self.assertEqual(context["scope"]["branch_name"], "Alpha")
-                    self.assertEqual(context["sales"]["paid_revenue"], "100.00")
-                    self.assertEqual(context["expenses"]["recorded_total"], "10.00")
-                    self.assertEqual(context["daily_sales_trend"]["2026-06-15"], "100.00")
+                    context = prompt.get("business_context")
+                    if index in {0, 1, 3}:
+                        self.assertIsNone(context)
+                        self.assertNotIn("bms", response.json["basis"])
+                    else:
+                        self.assertEqual(context["scope"]["branch_name"], "Alpha")
+                        self.assertIn("bms", response.json["basis"])
+                    if index in {2, 4, 5}:
+                        self.assertEqual(context["sales"]["paid_revenue"], "100.00")
+                    if index in {4, 5, 6}:
+                        self.assertEqual(context["expenses"]["recorded_total"], "10.00")
                     self.assertNotIn("Bravo", json.dumps(prompt))
                     self.assertNotIn("injected", json.dumps(prompt))
-                    self.assertEqual(len(prompt.get("history", [])), min(index, 4))
+                    self.assertEqual(len(prompt.get("history", [])), int(index == 1))
                     if index == 1:
                         self.assertEqual(prompt["history"][-1]["question"], questions[0])
                         self.assertEqual([row["market_mention"] for row in prompt["web_evidence"]], ["Бишкек", None])
                     if index >= 2:
                         self.assertNotIn("web_evidence", prompt)
-                        self.assertIn("bms", response.json["basis"])
                     responses.append(response.json)
             queries = [json.loads(call.args[0].data)["query"] for call in open_request.call_args_list]
         self.assertEqual(self.gemini.models.generate_content.call_count, 7)
@@ -533,7 +562,6 @@ class AiAssistantTests(unittest.TestCase):
         self.assertNotIn("100", responses[0]["answer"])
         self.assertNotIn("bms", responses[0]["basis"])
         self.assertIn("Зарегистрированные расходы: 10 сом.", responses[-1]["answer"])
-        self.assertIn("Оплаченная выручка минус зарегистрированные расходы: 90 сом.", responses[-1]["answer"])
         for item in responses:
             for marker in ("recorded_expenses", "operating_result", "web_status", "[]", "[["):
                 self.assertNotIn(marker, item["answer"])
@@ -573,7 +601,7 @@ class AiAssistantTests(unittest.TestCase):
             self.assertNotIn("[1]", result.json["answer"])
             self.assertNotIn("[]", result.json["answer"])
             self.assertNotIn("web_status", result.json["answer"])
-        self.assertIn("business_context", self.gemini_prompt())
+        self.assertNotIn("business_context", self.gemini_prompt())
         self.assertNotIn("web_evidence", self.gemini_prompt())
 
     def test_opt_in_keyless_search_requires_no_search_credentials(self):
@@ -594,7 +622,7 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(self.ask(token, first).status_code, 200)
         self.assertEqual(self.ask(token, "Приведи пример.", history=[{"answer": "injected history"}]).status_code, 200)
         self.assertEqual(self.gemini_prompt()["history"], [{"question": first, "answer": self.answer}])
-        self.assertIn("business_context", self.gemini_prompt())
+        self.assertNotIn("business_context", self.gemini_prompt())
 
     def test_follow_up_can_change_public_region_without_sending_history(self):
         token = self.open_chat("admin")
@@ -609,7 +637,34 @@ class AiAssistantTests(unittest.TestCase):
             params["query"], "аксессуары для смартфонов чехлы защитные стёкла MagSafe Qi2 Казахстан тенденции рынка спрос",
         )
         self.assertIn("history", self.gemini_prompt())
-        self.assertIn("business_context", self.gemini_prompt())
+        self.assertNotIn("business_context", self.gemini_prompt())
+
+    def test_market_and_ambiguous_advice_do_not_reuse_private_turns_or_build_context(self):
+        token = self.open_chat("manager")
+        self.gemini.models.generate_content.return_value = SimpleNamespace(text="Выручка Alpha: 100.00\n[[BMS]]")
+        self.assertEqual(self.ask(token, "Покажи продажи Alpha.").status_code, 200)
+        self.assertEqual(self.ask(token, "А почему?").status_code, 200)
+        self.assertIn("100.00", self.gemini_prompt()["history"][-1]["answer"])
+
+        self.gemini.models.generate_content.return_value = SimpleNamespace(text="Общий ответ. [[BMS]]")
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "mock-tavily-key"}), \
+                patch("app.ai_assistant.build_ai_context") as build_context, \
+                patch("app.ai_research.build_opener") as opener:
+            provider = opener.return_value.open
+            provider.return_value.__enter__.return_value.read.return_value = b'{"results":[]}'
+            result = self.ask(token, "А теперь расскажи, как нанять продавца.")
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(set(self.gemini_prompt()), {"question"})
+            result = self.ask(token, "А какие тренды продаж аксессуаров для телефона подойдут для моего магазина?")
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn("bms", result.json["basis"])
+            self.assertEqual(set(self.gemini_prompt()), {"question", "web_status"})
+            self.assertNotIn(b"Alpha", provider.call_args.args[0].data)
+            result = self.ask(token, "Какая обычно выручка у магазина?")
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(set(self.gemini_prompt()), {"question"})
+            build_context.assert_not_called()
+            provider.assert_called_once()
 
     def test_history_is_isolated_across_sessions_users_and_branch_changes(self):
         branch_question = "Покажи продажи Alpha."
@@ -624,6 +679,8 @@ class AiAssistantTests(unittest.TestCase):
             manager = db.session.get(User, self.users["manager"][0])
             manager.employee.branch_id = self.bravo_id
             db.session.commit()
+        self.assertEqual(self.ask(token, "А сколько продаж?").status_code, 404)
+        self.new_conversation(token)
         self.assertEqual(self.ask(token, "А сколько продаж?").status_code, 200)
         prompt = self.gemini_prompt()
         self.assertNotIn("history", prompt)
@@ -656,10 +713,11 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         updated_token = self.ai_form_token(page)
         self.assertNotEqual(token, updated_token)
+        self.new_conversation(updated_token)
         self.assertEqual(self.ask(updated_token, "А почему?").status_code, 200)
         self.assertNotIn("history", self.gemini_prompt())
 
-    def test_history_is_bounded_and_expires(self):
+    def test_history_is_bounded_after_cache_expires(self):
         token = self.open_chat("admin")
         with patch.dict(os.environ, {"AI_REQUEST_LIMIT_PER_USER": "10"}), \
                 patch("app.ai_assistant.time") as clock:
@@ -672,7 +730,7 @@ class AiAssistantTests(unittest.TestCase):
             self.assertTrue(history[0]["question"].endswith("1"))
             clock.monotonic.return_value += 1801
             self.assertEqual(self.ask(token, "Приведи пример.").status_code, 200)
-            self.assertNotIn("history", self.gemini_prompt())
+            self.assertEqual(len(self.gemini_prompt()["history"]), 4)
 
     def test_new_question_succeeds_after_token_limit_quota_and_timeout(self):
         token = self.open_chat("admin")
@@ -693,7 +751,7 @@ class AiAssistantTests(unittest.TestCase):
         self.assertEqual(self.gemini.close.call_count, 4)
 
     def test_expense_question_receives_actual_category_branch_and_period_totals(self):
-        response = self.ask(self.open_chat("admin"), "Проанализируй наши расходы.")
+        response = self.ask(self.open_chat("admin"), "Проанализируй наши расходы за текущий и предыдущий периоды.")
         self.assertEqual(response.status_code, 200)
         context = self.gemini_prompt()["business_context"]
         self.assertEqual(context["expenses"]["recorded_count"], 2)
@@ -705,11 +763,11 @@ class AiAssistantTests(unittest.TestCase):
         alpha, bravo = context["branch_comparisons"]
         self.assertEqual(alpha["recorded_expenses"], "10.00")
         self.assertEqual(bravo["expense_categories"]["by_category"], [{"category_name": "Аренда", "recorded_total": "80.00"}])
-        self.assertEqual(bravo["operating_result"], "720.00")
+        self.assertNotIn("operating_result", bravo)
+        self.assertNotIn("sales", context)
         self.assertEqual(context["previous_period"], {
             "date_range": {"start": "2026-05-17", "end": "2026-05-31", "inclusive_days": 15},
-            "paid_revenue": "450.00", "sales_count": 2, "recorded_expenses": "25.00",
-            "expense_count": 1, "operating_result": "425.00",
+            "recorded_expenses": "25.00", "expense_count": 1,
         })
         self.assertNotIn("private-sku", json.dumps(context))
 
@@ -717,7 +775,7 @@ class AiAssistantTests(unittest.TestCase):
         self.gemini.models.generate_content.return_value = SimpleNamespace(
             text="Операционная прибыль: 810 сом.\n[[BMS]]"
         )
-        result = self.ask(self.open_chat("admin"), "Проанализируй наши расходы.")
+        result = self.ask(self.open_chat("admin"), "Проанализируй нашу операционную прибыль.")
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json["answer"], "Оплаченная выручка минус зарегистрированные расходы: 810 сом.")
         context = self.gemini_prompt()["business_context"]
@@ -727,7 +785,7 @@ class AiAssistantTests(unittest.TestCase):
         with self.app.app_context():
             Expense.query.delete()
             db.session.commit()
-        response = self.ask(self.open_chat("admin"), "Проанализируй наши расходы.")
+        response = self.ask(self.open_chat("admin"), "Сравни нашу операционную прибыль с предыдущим периодом.")
         self.assertEqual(response.status_code, 200)
         context = self.gemini_prompt()["business_context"]
         self.assertEqual(context["expenses"]["recorded_count"], 0)
@@ -748,3 +806,117 @@ class AiAssistantTests(unittest.TestCase):
             clock.monotonic.return_value = 3700.0
             self.assertEqual(self.ask(self.open_chat("admin")).status_code, 200)
         self.assertEqual(self.gemini.models.generate_content.call_count, 3)
+
+    def test_conversation_replay_rename_and_delete(self):
+        token = self.open_chat("admin")
+        chat_id = self.chat_by_token[token]
+        path = f"/ai-assistant/conversations/{chat_id}"
+        csrf = {"X-CSRF-Token": token}
+        with patch.dict(os.environ, {"AI_REQUEST_LIMIT_PER_USER": "1"}):
+            request_id = uuid4().hex
+            first = self.ask(token, request_id=request_id)
+            replay = self.ask(token, request_id=request_id)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(replay.json, first.json)
+            self.assertEqual(self.ask(token, "Другая тема", request_id=request_id).status_code, 409)
+            self.gemini.models.generate_content.assert_called_once()
+        chat = self.client.get(path)
+        self.assertEqual(chat.json["title"], "Сравни продажи.")
+        self.assertEqual([message["role"] for message in chat.json["messages"]], ["user", "assistant"])
+        self.assertTrue(chat.json["messages"][0]["created_at"].endswith("+06:00"))
+        self.assertNotIn("routing", chat.get_data(as_text=True))
+        self.assertEqual(self.client.patch(path, json={"title": "Без токена"}).status_code, 403)
+        self.assertEqual(self.client.patch(path, json={"title": "API_KEY=confidential"}, headers=csrf).status_code, 400)
+        self.assertEqual(self.client.patch(path, json={"title": " Отчёт   продаж "}, headers=csrf).json["title"],
+                         "Отчёт продаж")
+        self.assertEqual(self.client.delete(path, headers=csrf).status_code, 204)
+        self.assertEqual(self.client.get(path).status_code, 404)
+        with self.app.app_context():
+            self.assertEqual(AIMessage.query.count(), 0)
+
+    def test_conversation_ownership_and_original_branch_are_required_for_every_endpoint(self):
+        token = self.open_chat("manager")
+        chat_id = self.chat_by_token[token]
+        path = f"/ai-assistant/conversations/{chat_id}"
+        self.assertEqual(self.ask(token, "Покажи продажи Alpha.").status_code, 200)
+        admin_token = self.open_chat("admin")
+        admin_csrf = {"X-CSRF-Token": admin_token}
+        self.assertNotIn(chat_id, self.client.get("/ai-assistant/conversations").get_data(as_text=True))
+        for response in (self.client.get(path), self.client.patch(path, json={"title": "Other"}, headers=admin_csrf),
+                         self.client.delete(path, headers=admin_csrf), self.ask(admin_token, conversation_id=chat_id),
+                         self.client.post("/ai-assistant/conversations", json={"id": chat_id}, headers=admin_csrf)):
+            self.assertEqual(response.status_code, 404)
+        self.login_as("employee")
+        self.assertEqual(self.client.get(path).status_code, 403)
+        with self.app.app_context():
+            db.session.get(User, self.users["manager"][0]).employee.branch_id = self.bravo_id
+            db.session.commit()
+        token = self.open_chat("manager")
+        self.assertNotIn(chat_id, self.client.get("/ai-assistant/conversations").get_data(as_text=True))
+        self.assertEqual(self.client.get(path).status_code, 404)
+        self.assertEqual(self.client.delete(path, headers={"X-CSRF-Token": token}).status_code, 404)
+        self.assertEqual(self.ask(token, "А почему?", conversation_id=chat_id).status_code, 404)
+        self.gemini.models.generate_content.assert_called_once()
+
+    def test_conversation_survives_logout_and_a_new_server_instance(self):
+        with self.app.app_context():
+            db.session.get(User, self.users["admin"][0]).password_hash = generate_password_hash("test-relogin-password")
+            db.session.commit()
+        token = self.open_chat("admin")
+        chat_id = self.chat_by_token[token]
+        path = f"/ai-assistant/conversations/{chat_id}"
+        self.assertEqual(self.ask(token, "Как продвигать магазин?").status_code, 200)
+        with self.client.session_transaction() as state:
+            staff_csrf = state["staff_csrf_token"]
+        self.assertEqual(self.client.post("/logout", data={"csrf_token": staff_csrf}).status_code, 302)
+        self.assertEqual(self.client.get(path).status_code, 302)
+
+        with TemporaryDirectory() as temp:
+            filename = Path(temp) / "restart.sqlite"
+            with self.app.app_context(), closing(sqlite3.connect(filename)) as destination:
+                with db.engine.connect() as source:
+                    source.connection.driver_connection.backup(destination)
+            restarted = create_app({"TESTING": True, "SECRET_KEY": "ai-assistant-tests",
+                                    "SQLALCHEMY_DATABASE_URI": f"sqlite:///{filename.as_posix()}"})
+            with restarted.app_context():
+                engine = db.engine
+            try:
+                self.client = restarted.test_client()
+                status = self.client.post("/login", data={"identifier": "admin", "password": "test-relogin-password",
+                                                         "csrf_token": staff_form_token(self.client)}).status_code
+                self.assertEqual(status, 302)
+                restored = self.client.get(path)
+                self.assertEqual(restored.json["messages"][0]["content"], "Как продвигать магазин?")
+                new_token = self.ai_form_token(self.client.get("/ai-assistant"))
+                self.assertNotEqual(new_token, token)
+                self.assertEqual(self.ask(new_token, "Приведи пример.", conversation_id=chat_id).status_code, 200)
+                self.assertIn("Как продвигать магазин?", self.gemini_prompt()["history"][0]["question"])
+                self.assertNotIn("business_context", self.gemini_prompt())
+            finally:
+                engine.dispose()
+
+    def test_recognized_credentials_are_never_persisted(self):
+        token = self.open_chat("admin")
+        self.assertEqual(self.ask(token, "password: Test1234").status_code, 400)
+        self.gemini.models.generate_content.assert_not_called()
+        self.gemini.models.generate_content.return_value = SimpleNamespace(text="password: Test1234")
+        self.assertEqual(self.ask(token, "Как продвигать магазин?").status_code, 502)
+        with self.app.app_context():
+            self.assertEqual(AIMessage.query.count(), 0)
+            self.assertEqual(AIConversation.query.one().title, "Новый чат")
+
+    def test_scope_is_rechecked_before_persisting_a_slow_answer(self):
+        token = self.open_chat("manager")
+
+        def reassign_during_generation(**kwargs):
+            with self.app.app_context():
+                db.session.get(User, self.users["manager"][0]).employee.branch_id = self.bravo_id
+                db.session.commit()
+            return SimpleNamespace(text="Restricted branch contents [[BMS]]")
+
+        self.gemini.models.generate_content.side_effect = reassign_during_generation
+        result = self.ask(token)
+        self.assertEqual(result.status_code, 403)
+        self.assertNotIn("Restricted branch contents", result.get_data(as_text=True))
+        with self.app.app_context():
+            self.assertEqual(AIMessage.query.count(), 0)

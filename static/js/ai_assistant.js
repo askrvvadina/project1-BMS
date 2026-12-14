@@ -6,6 +6,9 @@
     const loading = document.querySelector('.ai-loading');
     const error = document.querySelector('.ai-error');
     const suggestions = document.querySelector('.ai-suggestions');
+    const dateTime = new Intl.DateTimeFormat('ru-RU', {
+        timeZone: 'Asia/Bishkek', dateStyle: 'short', timeStyle: 'short',
+    });
 
     function appendInline(element, text) {
         const inline = /(?:\x60([^\x60]+)\x60)|(?:\*\*(.+?)\*\*|__(.+?)__)|(?<!\w)(?:\*([^*\n]+)\*|_([^_\n]+)_)(?!\w)/g;
@@ -123,12 +126,20 @@
         }
     }
 
-    function addMessage(text, fromUser, result) {
+    function renderMessage(result) {
+        const text = result.content;
+        const fromUser = result.role === 'user';
         const message = document.createElement('article');
         message.className = fromUser ? 'ai-message ai-message-user' : 'ai-message';
         const author = document.createElement('strong');
-        author.textContent = fromUser ? 'Вы' : 'AI-ассистент';
+        author.textContent = fromUser ? 'Вы' : 'Бизнес-ассистент';
         message.append(author);
+        if (result.created_at) {
+            const timestamp = document.createElement('time');
+            timestamp.dateTime = result.created_at;
+            timestamp.textContent = dateTime.format(new Date(result.created_at));
+            message.append(timestamp);
+        }
         if (fromUser) {
             const paragraph = document.createElement('p');
             paragraph.textContent = text;
@@ -142,9 +153,242 @@
             appendAnswer(message, text);
             appendSources(message, result.sources);
         }
-        transcript.append(message);
-        transcript.scrollTop = transcript.scrollHeight;
+        return message;
     }
+
+    const workspace = document.querySelector('.ai-workspace');
+    const chatList = workspace.querySelector('.ai-chat-list');
+    const historyPanel = document.getElementById('ai-history');
+    const historyToggle = document.getElementById('ai-history-toggle');
+    const historyStatus = workspace.querySelector('.ai-history-status');
+    const title = document.getElementById('ai-chat-title');
+    const actions = workspace.querySelector('.ai-chat-actions');
+    const newChat = workspace.querySelector('.ai-new-chat');
+    const rename = workspace.querySelector('.ai-rename-chat');
+    const remove = workspace.querySelector('.ai-delete-chat');
+    const older = workspace.querySelector('.ai-older');
+    const welcome = workspace.querySelector('.ai-empty');
+    const mobile = window.matchMedia('(max-width: 920px)');
+    const conversationUrl = workspace.dataset.conversations;
+    let chatId = null;
+    let before = null;
+    let pending = null;
+    let busy = false;
+    let historyOpen = false;
+
+    function makeId() {
+        return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+            byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    function showError(message) {
+        error.textContent = message || '';
+        error.hidden = !message;
+    }
+
+    function syncHistory(open, restoreFocus = false) {
+        historyOpen = mobile.matches && open;
+        if (restoreFocus && mobile.matches) historyToggle.focus();
+        historyPanel.hidden = mobile.matches && !historyOpen;
+        historyToggle.setAttribute('aria-expanded', String(!mobile.matches || historyOpen));
+    }
+
+    function setBusy(value) {
+        busy = value;
+        question.readOnly = value;
+        transcript.setAttribute('aria-busy', String(value));
+        for (const button of [send, newChat, rename, remove, older, ...chatList.querySelectorAll('button')]) {
+            button.disabled = value;
+        }
+    }
+
+    async function requestJson(url, method = 'GET', body) {
+        const response = await fetch(url, {
+            method,
+            headers: method === 'GET' ? {} : {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': form.elements.csrf_token.value,
+            },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        if (response.status === 204) return;
+        const result = response.headers.get('content-type')?.includes('application/json')
+            ? await response.json() : {};
+        if (!response.ok || response.redirected) {
+            const failure = new Error(result.error || (response.redirected || response.status === 403
+                ? 'Доступ к ассистенту недоступен. Войдите в BMS снова.'
+                : 'Не удалось выполнить запрос. Попробуйте немного позже.'));
+            failure.status = response.redirected ? 401 : response.status;
+            throw failure;
+        }
+        return result;
+    }
+
+    function updateSelection(id) {
+        chatId = id;
+        const url = new URL(location.href);
+        if (id) url.searchParams.set('chat', id);
+        else url.searchParams.delete('chat');
+        history.replaceState(null, '', url);
+        chatList.querySelectorAll('button[data-chat-id]').forEach((button) => {
+            if (button.dataset.chatId === id) button.setAttribute('aria-current', 'true');
+            else button.removeAttribute('aria-current');
+        });
+    }
+
+    function clearChat() {
+        updateSelection(null);
+        pending = null;
+        before = null;
+        title.textContent = 'Новый чат';
+        transcript.replaceChildren(welcome);
+        actions.hidden = true;
+        older.hidden = true;
+        suggestions.hidden = false;
+        question.value = '';
+    }
+
+    async function reportFailure(failure) {
+        if ([401, 403, 404].includes(failure.status)) {
+            clearChat();
+            chatList.replaceChildren();
+            historyStatus.textContent = 'История недоступна.';
+            historyStatus.hidden = false;
+            if (failure.status === 404) {
+                try { await refreshList(); } catch { /* Keep the unavailable state. */ }
+            }
+        }
+        showError(failure.status ? failure.message : 'Связь с BMS прервалась. Проверьте подключение и повторите попытку.');
+    }
+
+    function showConversation(chat, focusTitle = false) {
+        updateSelection(chat.id);
+        title.textContent = chat.title;
+        actions.hidden = false;
+        before = chat.before;
+        older.hidden = !before;
+        transcript.replaceChildren(...chat.messages.map(renderMessage));
+        if (!chat.messages.length) transcript.append(welcome);
+        transcript.scrollTop = transcript.scrollHeight;
+        suggestions.hidden = !!chat.messages.length;
+        if (focusTitle) title.focus();
+    }
+
+    async function refreshList() {
+        const { conversations, today } = await requestJson(conversationUrl);
+        const yesterday = new Date(Date.parse(today) - 86400000).toISOString().slice(0, 10);
+        const fragments = document.createDocumentFragment();
+        let group;
+        for (const chat of conversations) {
+            const day = chat.updated_at.slice(0, 10);
+            if (day !== group) {
+                const heading = document.createElement('h3');
+                heading.textContent = day === today ? 'Сегодня'
+                    : day === yesterday ? 'Вчера' : day.split('-').reverse().join('.');
+                fragments.append(heading);
+                group = day;
+            }
+            const button = document.createElement('button');
+            button.className = 'text-btn';
+            button.type = 'button';
+            button.dataset.chatId = chat.id;
+            button.textContent = chat.title;
+            button.disabled = busy;
+            if (chat.id === chatId) button.setAttribute('aria-current', 'true');
+            fragments.append(button);
+        }
+        chatList.replaceChildren(fragments);
+        historyStatus.textContent = conversations.length ? '' : 'Сохранённых чатов пока нет.';
+        historyStatus.hidden = !!conversations.length;
+    }
+
+    async function openChat(id) {
+        if (busy) return;
+        setBusy(true);
+        showError('');
+        try {
+            showConversation(await requestJson(conversationUrl + '/' + id), true);
+            syncHistory(false);
+            pending = null;
+            question.value = '';
+        } catch (failure) {
+            await reportFailure(failure);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    historyToggle.addEventListener('click', () => {
+        syncHistory(!historyOpen);
+        if (historyOpen) newChat.focus();
+    });
+    historyPanel.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && historyOpen) syncHistory(false, true);
+    });
+    mobile.addEventListener('change', () => syncHistory(false, historyPanel.contains(document.activeElement)));
+    syncHistory(false);
+
+    newChat.addEventListener('click', () => {
+        clearChat();
+        showError('');
+        syncHistory(false);
+        question.focus();
+    });
+
+    chatList.addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-chat-id]');
+        if (button) openChat(button.dataset.chatId);
+    });
+
+    rename.addEventListener('click', async () => {
+        const name = window.prompt('Название чата', title.textContent);
+        if (name === null) return;
+        setBusy(true);
+        showError('');
+        try {
+            const chat = await requestJson(conversationUrl + '/' + chatId, 'PATCH', { title: name });
+            title.textContent = chat.title;
+            await refreshList();
+        } catch (failure) {
+            await reportFailure(failure);
+        } finally {
+            setBusy(false);
+        }
+    });
+
+    remove.addEventListener('click', async () => {
+        if (!window.confirm('Удалить чат и все его сообщения?')) return;
+        setBusy(true);
+        showError('');
+        try {
+            await requestJson(conversationUrl + '/' + chatId, 'DELETE');
+            clearChat();
+            await refreshList();
+            question.focus();
+        } catch (failure) {
+            await reportFailure(failure);
+        } finally {
+            setBusy(false);
+        }
+    });
+
+    older.addEventListener('click', async () => {
+        if (!before) return;
+        setBusy(true);
+        showError('');
+        try {
+            const page = await requestJson(conversationUrl + '/' + chatId + '?before=' + before);
+            const offset = transcript.scrollHeight - transcript.scrollTop;
+            transcript.prepend(...page.messages.map(renderMessage));
+            transcript.scrollTop = transcript.scrollHeight - offset;
+            before = page.before;
+            older.hidden = !before;
+        } catch (failure) {
+            await reportFailure(failure);
+        } finally {
+            setBusy(false);
+        }
+    });
 
     suggestions.addEventListener('click', (event) => {
         const button = event.target.closest('[data-question]');
@@ -156,46 +400,54 @@
 
     form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        if (send.disabled) return;
+        if (busy) return;
         const text = question.value.trim();
         if (!text || [...text].length > Number(question.maxLength)) {
-            error.textContent = `Введите вопрос длиной до ${question.maxLength} символов.`;
-            error.hidden = false;
+            showError('Введите вопрос допустимой длины.');
             question.focus();
             return;
         }
 
-        error.hidden = true;
+        showError('');
+        setBusy(true);
         loading.hidden = false;
-        send.disabled = true;
+        if (!pending || pending.text !== text) {
+            pending = { text, requestId: makeId(), chatId: chatId || makeId() };
+        }
+        const draft = renderMessage({ content: text, role: 'user' });
+        welcome.remove();
+        transcript.append(draft);
+        transcript.scrollTop = transcript.scrollHeight;
         try {
-            addMessage(text, true);
-            question.value = '';
-            const response = await fetch(form.action, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRF-Token': form.elements.csrf_token.value,
-                },
-                body: JSON.stringify({ question: text }),
-            });
-            const result = response.headers.get('content-type')?.includes('application/json')
-                ? await response.json() : {};
-            if (response.ok && typeof result.answer === 'string') {
-                addMessage(result.answer, false, result);
-            } else {
-                error.textContent = result.error || (response.redirected || response.status === 403
-                    ? 'Доступ к ассистенту недоступен. Войдите в BMS снова.'
-                    : 'Не удалось получить ответ. Попробуйте немного позже.');
-                error.hidden = false;
+            if (!chatId) {
+                await requestJson(conversationUrl, 'POST', { id: pending.chatId });
+                updateSelection(pending.chatId);
             }
-        } catch {
-            error.textContent = 'Связь с BMS прервалась. Проверьте подключение и повторите попытку.';
-            error.hidden = false;
+            await requestJson(form.action, 'POST', {
+                question: text, conversation_id: chatId, request_id: pending.requestId,
+            });
+            showConversation(await requestJson(conversationUrl + '/' + chatId));
+            pending = null;
+            question.value = '';
+            await refreshList();
+        } catch (failure) {
+            draft.remove();
+            if (!transcript.children.length) transcript.append(welcome);
+            await reportFailure(failure);
         } finally {
             loading.hidden = true;
-            send.disabled = false;
-            if (!error.hidden && !question.value) question.value = text;
+            setBusy(false);
         }
     });
+
+    (async () => {
+        const selected = new URL(location.href).searchParams.get('chat');
+        try {
+            await refreshList();
+            if (selected && /^[0-9a-f]{32}$/.test(selected)) await openChat(selected);
+        } catch (failure) {
+            historyStatus.textContent = 'Не удалось загрузить историю.';
+            showError(failure.message);
+        }
+    })();
 })();

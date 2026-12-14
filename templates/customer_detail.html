@@ -57,7 +57,7 @@
                     {% for sale, branch in purchase_rows %}
                     <tr>
                         <td>#{{ sale.id }}</td>
-                        <td>{{ sale.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
+                        <td>{{ (sale.created_at|business_datetime).strftime('%d.%m.%Y %H:%M') }}</td>
                         <td>{{ branch.name }}</td>
                         <td>{{ '%.2f'|format(sale.total_amount) }}</td>
                         <td>{{ '%.2f'|format(sale.discount or 0) }}</td>

@@ -1,18 +1,27 @@
 import unittest
 from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread, current_thread
 from unittest.mock import patch
+from uuid import uuid4
 
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app import create_app, db
-from app.models import Branch, BranchInventory, Category, Employee, InventoryTransaction, Notification, Product, User
+from app.models import AuditLog, Branch, BranchInventory, Category, Employee, InventoryTransaction, Notification, Product, User
 from staff_session import set_staff_session, staff_form_token
 
 
 class NotificationTests(unittest.TestCase):
     def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory, "notifications.sqlite").as_posix()
         self.app = create_app({
-            "TESTING": True, "SECRET_KEY": "notification-tests", "SQLALCHEMY_DATABASE_URI": "sqlite://",
+            "TESTING": True, "SECRET_KEY": "notification-tests", "SQLALCHEMY_DATABASE_URI": f"sqlite:///{database}",
+            "SQLALCHEMY_ENGINE_OPTIONS": {"connect_args": {"timeout": 0}},
             "ENVIRONMENT": "development", "PUBLIC_BASE_URL": None,
         })
         with self.app.app_context():
@@ -115,6 +124,53 @@ class NotificationTests(unittest.TestCase):
         first, second = self.alerts("admin")
         self.assertIsNone(first.resolved_at)
         self.assertIsNotNone(second.resolved_at)
+
+    def test_threshold_reconciliation_uses_stock_committed_by_concurrent_checkout(self):
+        with self.app.app_context():
+            db.session.get(BranchInventory, self.inventory_id).minimum_stock = 0
+            db.session.commit()
+        read_threshold, resume = Event(), Event()
+        replies = []
+        threshold_client = self.client_for("admin")
+        checkout_client = self.client_for("admin")
+        sale = {"operation_id": str(uuid4()), "branch_id": self.branch_id, "payment_method": "cash",
+                "items": [{"product_id": self.product_id, "quantity": 1}]}
+
+        def threshold_update():
+            replies.append(threshold_client.post("/inventory", data={
+                "action": "threshold", "branch_id": self.branch_id, "product_id": self.product_id, "minimum_stock": 2,
+            }))
+
+        worker = Thread(target=threshold_update)
+
+        def pause_threshold(db_session, instance):
+            if current_thread() is worker and isinstance(instance, BranchInventory):
+                read_threshold.set()
+                if not resume.wait(10):
+                    raise RuntimeError("threshold test timed out")
+
+        event.listen(Session, "loaded_as_persistent", pause_threshold)
+        try:
+            worker.start()
+            try:
+                self.assertTrue(read_threshold.wait(10))
+                checkout = checkout_client.post("/sales/checkout", json=sale)
+                self.assertEqual(checkout.status_code, 201)
+            finally:
+                resume.set()
+                worker.join(timeout=10)
+        finally:
+            event.remove(Session, "loaded_as_persistent", pause_threshold)
+        self.assertEqual([reply.status_code for reply in replies], [302])
+        with self.app.app_context():
+            inventory = db.session.get(BranchInventory, self.inventory_id)
+            self.assertEqual((inventory.stock_quantity, inventory.minimum_stock), (2, 2))
+            self.assertEqual(InventoryTransaction.query.count(), 1)
+            self.assertEqual({row.action for row in AuditLog.query.all()}, {"sale_completed", "inventory_threshold_changed"})
+        alerts = self.alerts("admin")
+        self.assertEqual(len(alerts), 1)
+        self.assertIsNone(alerts[0].resolved_at)
+        self.assertIn("Current stock: 2", alerts[0].message)
 
     def test_recipient_scope_applies_to_creation_feed_bell_and_read_actions(self):
         self.move("write_off", 1)

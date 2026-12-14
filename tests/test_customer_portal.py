@@ -18,7 +18,9 @@ from app.models import (
     GuestLoyaltyClaim,
     LoyaltyTransaction,
     Sale,
+    User,
 )
+from staff_session import set_staff_session
 
 
 class CustomerPortalTests(unittest.TestCase):
@@ -127,6 +129,59 @@ class CustomerPortalTests(unittest.TestCase):
             base_url="https://bms.example.test",
             json={"token": token},
         )
+
+    def test_deleted_customer_and_reused_id_reject_stale_dashboard_and_claim(self):
+        base_url = "https://bms.example.test"
+        self.login_customer()
+        sale_id, token = self.create_guest_claim()
+        self.assertEqual(self.validate_claim(token).status_code, 200)
+        stale_cookie = self.client.get_cookie(self.app.config["SESSION_COOKIE_NAME"], domain="bms.example.test")
+        csrf = self.csrf()
+
+        with self.app.app_context():
+            # Leave the signed-in account at SQLite's highest customer row ID.
+            db.session.delete(db.session.get(Customer, self.ids["legacy_customer"]))
+            admin = User(username="portal-test-admin", email="admin@example.test", role="admin", password_hash="unused")
+            db.session.add(admin)
+            db.session.commit()
+            admin_id = admin.id
+            old_version = db.session.get(Customer, self.ids["customer"]).portal_session_version
+        staff = self.app.test_client()
+        set_staff_session(self.app, staff, admin_id, base_url=base_url)
+        delete = staff.post(f"/customers/{self.ids['customer']}/delete", base_url=base_url)
+        self.assertEqual(delete.headers["Location"], "/customers")
+        self.assertEqual(self.client.get("/portal", base_url=base_url).headers["Location"], "/portal/login")
+
+        with self.app.app_context():
+            replacement = Customer(name="Replacement customer", phone="+996555123456", registration_date=date.today(),
+                                   password_hash=generate_password_hash("replacement-password"))
+            db.session.add(replacement)
+            db.session.commit()
+            self.assertEqual(replacement.id, self.ids["customer"])
+            self.assertNotEqual(replacement.portal_session_version, old_version)
+
+        for method, path in (("GET", "/portal"), ("GET", "/portal/claim"), ("POST", "/portal/claim")):
+            with self.subTest(method=method, path=path):
+                self.client.set_cookie(stale_cookie.key, stale_cookie.value, domain="bms.example.test")
+                response = self.client.open(path, method=method, base_url=base_url, data={"csrf_token": csrf})
+                self.assertEqual(response.headers["Location"], "/portal/login")
+        with self.app.app_context():
+            self.assertIsNone(db.session.get(Sale, sale_id).customer_id)
+            self.assertIsNone(GuestLoyaltyClaim.query.one().claimed_at)
+            self.assertEqual(LoyaltyTransaction.query.count(), 0)
+
+    def test_legacy_portal_cookie_requires_login_again(self):
+        base_url = "https://bms.example.test"
+        for path, status in (("/portal", 302), ("/portal/claim", 302), ("/portal/login", 200), ("/portal/register", 200)):
+            with self.subTest(path=path):
+                with self.client.session_transaction(base_url=base_url) as browser_session:
+                    browser_session["customer_id"] = self.ids["customer"]
+                    browser_session["portal_csrf_token"] = "old-token"
+                self.assertEqual(self.client.get(path, base_url=base_url).status_code, status)
+                with self.client.session_transaction(base_url=base_url) as browser_session:
+                    self.assertNotIn("customer_id", browser_session)
+        self.login_customer()
+        self.assertEqual(self.client.get("/portal", base_url=base_url).status_code, 200)
 
     def test_http_lan_claim_validation_preserves_registration_session(self):
         _, token = self.create_guest_claim(amount=Decimal("100.00"))

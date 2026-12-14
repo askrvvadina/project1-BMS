@@ -21,7 +21,7 @@
         </header>
 
         <dl class="receipt-details">
-            <div><dt>Дата и время</dt><dd>{{ sale.created_at.strftime('%d.%m.%Y %H:%M:%S') }}</dd></div>
+            <div><dt>Дата и время (Бишкек)</dt><dd>{{ (sale.created_at|business_datetime).strftime('%d.%m.%Y %H:%M:%S') }}</dd></div>
             <div><dt>Филиал</dt><dd>{{ branch.name if branch else 'Не указан' }}</dd></div>
             <div><dt>Продавец</dt><dd>{{ seller.username if seller else 'Не указан' }}</dd></div>
             <div><dt>Клиент</dt><dd>{{ customer.name if customer else 'Без клиента' }}</dd></div>

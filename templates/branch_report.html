@@ -11,7 +11,7 @@
         start_date=request.args.get('analytics_start_date') or none,
         end_date=request.args.get('analytics_end_date') or none
     ) }}"
->← Back to Analytics</a>
+>← К аналитике</a>
 
 <section class="panel-card dashboard-filter-card" aria-label="Фильтры месячного отчёта">
     <form method="get" action="{{ url_for('branch_sales_report') }}" class="dashboard-filter-form branch-report-filter-form">
@@ -29,11 +29,11 @@
             <input id="branchReportMonth" type="month" name="month" value="{{ selected_month }}" required>
         </div>
         <div class="dashboard-filter-field">
-            <label for="branchReportStartDate">Start Date</label>
+            <label for="branchReportStartDate">Начало периода</label>
             <input id="branchReportStartDate" type="date" name="start_date" value="{{ selected_start_date|default('', true) }}">
         </div>
         <div class="dashboard-filter-field">
-            <label for="branchReportEndDate">End Date</label>
+            <label for="branchReportEndDate">Конец периода</label>
             <input id="branchReportEndDate" type="date" name="end_date" value="{{ selected_end_date|default('', true) }}">
         </div>
         <div class="dashboard-filter-actions">
@@ -67,20 +67,20 @@
             {% endif %}
         </div>
         <div class="branch-report-actions">
-            <a class="primary-btn branch-report-download" href="{{ comparison_excel_url }}" download="{{ comparison_excel_filename }}">Download Excel</a>
+            <a class="primary-btn branch-report-download" href="{{ comparison_excel_url }}" download="{{ comparison_excel_filename }}">Скачать Excel</a>
             <a class="secondary-btn branch-report-whatsapp" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer" aria-describedby="branch-report-whatsapp-hint">Открыть WhatsApp Web</a>
         </div>
     </div>
-    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp. При необходимости скачайте файл кнопкой Download Excel.</p>
+    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp.</p>
     <div class="table-wrap">
         <table class="data-table dashboard-product-table">
             <thead>
                 <tr>
-                    <th>Branch</th>
-                    <th>{% if comparison_report.is_custom_period %}Period Target{% else %}Monthly Target{% endif %}</th>
-                    <th>{% if comparison_report.is_custom_period %}Period Actual{% else %}Monthly Actual{% endif %}</th>
-                    <th>Difference</th>
-                    <th>Completion %</th>
+                    <th>Филиал</th>
+                    <th>{% if comparison_report.is_custom_period %}План за период{% else %}План за месяц{% endif %}</th>
+                    <th>{% if comparison_report.is_custom_period %}Факт за период{% else %}Факт за месяц{% endif %}</th>
+                    <th>Отклонение</th>
+                    <th>Выполнение, %</th>
                 </tr>
             </thead>
             <tbody>
@@ -94,7 +94,7 @@
                 </tr>
                 {% endfor %}
                 <tr>
-                    <th>{{ comparison_report.total_label }}</th>
+                    <th>{{ 'Итого по назначенному филиалу' if session.get('role')|lower == 'employee' else 'Итого по доступным филиалам' }}</th>
                     <th>{{ '%.2f'|format(comparison_report.network_totals.target) }}</th>
                     <th>{{ '%.2f'|format(comparison_report.network_totals.actual) }}</th>
                     <th>{{ '%.2f'|format(comparison_report.network_totals.difference) }}</th>
@@ -123,20 +123,20 @@
             {% endif %}
         </div>
         <div class="branch-report-actions">
-            <a class="primary-btn branch-report-download" href="{{ excel_url }}" download="{{ excel_filename }}">Download Excel</a>
+            <a class="primary-btn branch-report-download" href="{{ excel_url }}" download="{{ excel_filename }}">Скачать Excel</a>
             <a class="secondary-btn branch-report-whatsapp" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer" aria-describedby="branch-report-whatsapp-hint">Открыть WhatsApp Web</a>
         </div>
     </div>
-    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp. При необходимости скачайте файл кнопкой Download Excel.</p>
+    <p class="dashboard-chart-empty" id="branch-report-whatsapp-hint">Прикрепите скачанный Excel-файл вручную в нужном чате WhatsApp.</p>
     <div class="table-wrap">
         <table class="data-table dashboard-product-table">
             <thead>
                 <tr>
-                    <th>Date</th>
-                    <th>Target</th>
-                    <th>Actual</th>
-                    <th>Difference</th>
-                    <th>Completion %</th>
+                    <th>Дата</th>
+                    <th>План</th>
+                    <th>Факт</th>
+                    <th>Отклонение</th>
+                    <th>Выполнение, %</th>
                 </tr>
             </thead>
             <tbody>
@@ -160,10 +160,10 @@
         <table class="data-table dashboard-product-table">
             <thead>
                 <tr>
-                    <th>{% if report.is_custom_period %}Period Target{% else %}Target{% endif %}</th>
-                    <th>{% if report.is_custom_period %}Period Actual{% else %}Actual{% endif %}</th>
-                    <th>Difference</th>
-                    <th>Completion %</th>
+                    <th>План</th>
+                    <th>Факт</th>
+                    <th>Отклонение</th>
+                    <th>Выполнение, %</th>
                 </tr>
             </thead>
             <tbody>

@@ -2,6 +2,7 @@ import re
 import sqlite3
 import tempfile
 import unittest
+from uuid import uuid4
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -447,6 +448,7 @@ class CustomerManagementTests(unittest.TestCase):
         checkout = employee.post(
             "/sales/checkout",
             json={
+                "operation_id": str(uuid4()),
                 "items": [{"product_id": self.ids["product"], "quantity": 2}],
                 "payment_method": "card",
                 "customer_id": customer_id,

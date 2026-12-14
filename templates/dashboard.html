@@ -152,7 +152,12 @@
 <script id="categorySalesData" type="application/json">{{ category_chart | tojson }}</script>
 
 <section class="panel-card dashboard-low-stock-card">
-    <div class="panel-header"><h3>Товары с низким остатком — текущее состояние складов</h3></div>
+    <div class="panel-header">
+        <h3>Мало на складе</h3>
+        {% if can_view_inventory %}
+        <a class="text-btn" href="{{ url_for('inventory', branch_id=selected_branch_id, low_stock=1, _anchor='inventory-stock') }}">Проверить</a>
+        {% endif %}
+    </div>
     {% if low_stock %}
     <div class="table-wrap">
         <table class="data-table dashboard-product-table">
@@ -169,28 +174,32 @@
     {% endif %}
 </section>
 
-<section class="content-grid">
-    <article class="panel-card activity-panel">
+<section class="panel-card activity-panel">
         <div class="panel-header">
             <h3>Последние действия</h3>
-            <button class="text-btn" type="button">Показать все</button>
+            {% if can_view_audit %}
+            <a class="text-btn" href="{{ url_for('audit_log', branch_id=selected_branch_id) }}">Показать все</a>
+            {% endif %}
         </div>
 
+        {% if recent_activity %}
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead><tr><th>Действие</th><th>Пользователь</th><th>Филиал</th><th>Дата и время (Бишкек)</th></tr></thead>
+                <tbody>
+                {% for action in recent_activity %}
+                {% set local_time = action.created_at|business_datetime %}
+                <tr><td>{{ action.description }}</td><td>{{ action.actor }}</td><td>{{ action.branch }}</td>
+                    <td><time datetime="{{ local_time.isoformat() }}">{{ local_time.strftime('%d.%m.%Y %H:%M') }}</time></td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
         <div class="empty-state-box">
             <p>Пока нет недавних действий.</p>
         </div>
-    </article>
-
-    <article class="panel-card stock-panel">
-        <div class="panel-header">
-            <h3>Мало на складе</h3>
-            <button class="text-btn" type="button">Проверить</button>
-        </div>
-
-        <div class="empty-state-box">
-            <p>Нет товаров с низким остатком.</p>
-        </div>
-    </article>
+        {% endif %}
 </section>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
 <script src="{{ url_for('static', filename='js/dashboard.js') }}" defer></script>

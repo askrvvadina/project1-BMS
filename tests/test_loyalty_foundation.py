@@ -223,8 +223,8 @@ class LoyaltyMigrationTests(unittest.TestCase):
             db.create_all()
             customer = db.session.execute(
                 db.text(
-                    "INSERT INTO customers (name, registration_date) "
-                    "VALUES ('Model customer', '2026-01-01') RETURNING id"
+                    "INSERT INTO customers (name, registration_date, portal_session_version) "
+                    "VALUES ('Model customer', '2026-01-01', lower(hex(randomblob(16)))) RETURNING id"
                 )
             ).scalar_one()
             db.session.commit()

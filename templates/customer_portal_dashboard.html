@@ -37,7 +37,7 @@
         <li>
             <span>
                 <strong>{{ {'earn': 'Начисление', 'redeem': 'Использование', 'reversal': 'Корректировка'}.get(transaction.transaction_type, 'Операция') }}</strong>
-                <small>{{ transaction.created_at.strftime('%d.%m.%Y %H:%M') }}</small>
+                <small>{{ (transaction.created_at|business_datetime).strftime('%d.%m.%Y %H:%M') }}</small>
             </span>
             <b class="{{ 'positive' if transaction.points > 0 else 'negative' }}">
                 {{ '+' if transaction.points > 0 else '' }}{{ transaction.points }}

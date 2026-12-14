@@ -20,9 +20,43 @@ document.addEventListener('DOMContentLoaded', function () {
     let isSubmitting = false;
     let quoteRequest = 0;
 
-    if (!cartContainer || !emptyCart || !totalElement || !clearButton) {
+    if (!posPage || !cartContainer || !emptyCart || !totalElement || !clearButton) {
         return;
     }
+
+    const pendingKey = `bms:checkout:${posPage.dataset.checkoutScope}:${posPage.dataset.branchId}`;
+    let pendingCheckout = null;
+    try {
+        const stored = JSON.parse(sessionStorage.getItem(pendingKey));
+        if (stored && typeof stored.operation_id === 'string' && Array.isArray(stored.items)) {
+            pendingCheckout = stored;
+        }
+    } catch (_error) {
+        // The in-memory retry remains available if session storage is unavailable.
+    }
+
+    let restoredCheckout = pendingCheckout !== null;
+    const savePendingCheckout = function (payload) {
+        pendingCheckout = payload;
+        if (!payload) restoredCheckout = false;
+        try {
+            if (payload) sessionStorage.setItem(pendingKey, JSON.stringify(payload));
+            else sessionStorage.removeItem(pendingKey);
+        } catch (_error) {
+            // Retain the in-memory state for this page.
+        }
+    };
+
+    const newOperationId = function () {
+        // getRandomValues works on the local HTTP POS as well as on HTTPS.
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    };
+
+    const draftLocked = () => isSubmitting || pendingCheckout !== null;
 
     const formatAmount = function (amount) {
         return amount.toFixed(2);
@@ -38,7 +72,7 @@ document.addEventListener('DOMContentLoaded', function () {
             const item = cart.get(button.dataset.id);
             const quantity = item ? item.quantity : 0;
             const stock = Number.parseInt(button.dataset.stock, 10);
-            button.disabled = isSubmitting || stock <= 0 || quantity >= stock;
+            button.disabled = draftLocked() || stock <= 0 || quantity >= stock;
             button.textContent = quantity >= stock && stock > 0 ? 'В корзине всё количество' : 'Добавить';
         });
     };
@@ -128,7 +162,7 @@ document.addEventListener('DOMContentLoaded', function () {
             decrease.type = 'button';
             decrease.textContent = '−';
             decrease.setAttribute('aria-label', 'Уменьшить количество: ' + item.name);
-            decrease.disabled = isSubmitting || item.quantity <= 1;
+            decrease.disabled = draftLocked() || item.quantity <= 1;
             decrease.addEventListener('click', function () {
                 if (item.quantity > 1) {
                     item.quantity -= 1;
@@ -144,7 +178,7 @@ document.addEventListener('DOMContentLoaded', function () {
             increase.type = 'button';
             increase.textContent = '+';
             increase.setAttribute('aria-label', 'Увеличить количество: ' + item.name);
-            increase.disabled = isSubmitting || item.quantity >= item.stock;
+            increase.disabled = draftLocked() || item.quantity >= item.stock;
             increase.addEventListener('click', function () {
                 if (item.quantity < item.stock) {
                     item.quantity += 1;
@@ -156,7 +190,7 @@ document.addEventListener('DOMContentLoaded', function () {
             remove.type = 'button';
             remove.className = 'pos-remove-button';
             remove.textContent = 'Удалить';
-            remove.disabled = isSubmitting;
+            remove.disabled = draftLocked();
             remove.addEventListener('click', function () {
                 cart.delete(id);
                 renderCart();
@@ -168,14 +202,18 @@ document.addEventListener('DOMContentLoaded', function () {
             total += item.price * item.quantity;
         });
 
-        emptyCart.hidden = cart.size > 0;
+        emptyCart.hidden = cart.size > 0 || pendingCheckout !== null;
         totalElement.textContent = formatAmount(total);
-        clearButton.disabled = isSubmitting || cart.size === 0;
+        clearButton.disabled = draftLocked() || cart.size === 0;
+        [paymentSelect, customerSelect, redeemPointsInput].forEach(function (element) {
+            if (element) element.disabled = draftLocked();
+        });
         if (checkoutButton) {
-            checkoutButton.disabled = isSubmitting || cart.size === 0;
+            checkoutButton.disabled = isSubmitting || (!pendingCheckout && cart.size === 0);
+            checkoutButton.textContent = isSubmitting ? 'Оформление…' : pendingCheckout ? 'Повторить оформление' : 'Оформить продажу';
         }
         updateCatalogButtons();
-        refreshLoyaltyQuote();
+        if (!pendingCheckout) refreshLoyaltyQuote();
     };
 
     productCards.forEach(function (card) {
@@ -228,7 +266,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     clearButton.addEventListener('click', function () {
-        if (isSubmitting) {
+        if (draftLocked()) {
             return;
         }
         cart.clear();
@@ -241,36 +279,40 @@ document.addEventListener('DOMContentLoaded', function () {
 
     if (checkoutButton && posPage) {
         checkoutButton.addEventListener('click', async function () {
-            if (isSubmitting || cart.size === 0) {
+            if (isSubmitting || (!pendingCheckout && cart.size === 0)) {
                 return;
             }
 
-            const payload = {
-                items: Array.from(cart.entries()).map(function (entry) {
-                    return {
-                        product_id: Number.parseInt(entry[0], 10),
-                        quantity: entry[1].quantity
-                    };
-                }),
-                payment_method: paymentSelect ? paymentSelect.value : ''
-            };
-            if (redeemPointsInput && redeemPointsInput.value) {
-                const requestedPoints = Number(redeemPointsInput.value);
-                if (!Number.isSafeInteger(requestedPoints) || requestedPoints < 0) {
-                    if (feedback) {
-                        feedback.hidden = false;
-                        feedback.className = 'pos-feedback is-error';
-                        feedback.textContent = 'Количество списываемых баллов должно быть целым неотрицательным числом.';
+            if (!pendingCheckout) {
+                const payload = {
+                    items: Array.from(cart.entries()).map(function (entry) {
+                        return {
+                            product_id: Number.parseInt(entry[0], 10),
+                            quantity: entry[1].quantity
+                        };
+                    }),
+                    payment_method: paymentSelect ? paymentSelect.value : ''
+                };
+                if (redeemPointsInput && redeemPointsInput.value) {
+                    const requestedPoints = Number(redeemPointsInput.value);
+                    if (!Number.isSafeInteger(requestedPoints) || requestedPoints < 0) {
+                        if (feedback) {
+                            feedback.hidden = false;
+                            feedback.className = 'pos-feedback is-error';
+                            feedback.textContent = 'Количество списываемых баллов должно быть целым неотрицательным числом.';
+                        }
+                        return;
                     }
-                    return;
+                    payload.redeem_points = requestedPoints;
                 }
-                payload.redeem_points = requestedPoints;
-            }
-            if (posPage.dataset.branchId) {
-                payload.branch_id = Number.parseInt(posPage.dataset.branchId, 10);
-            }
-            if (customerSelect && customerSelect.value) {
-                payload.customer_id = Number.parseInt(customerSelect.value, 10);
+                if (posPage.dataset.branchId) {
+                    payload.branch_id = Number.parseInt(posPage.dataset.branchId, 10);
+                }
+                if (customerSelect && customerSelect.value) {
+                    payload.customer_id = Number.parseInt(customerSelect.value, 10);
+                }
+                payload.operation_id = newOperationId();
+                savePendingCheckout(payload);
             }
             isSubmitting = true;
             if (feedback) {
@@ -279,14 +321,13 @@ document.addEventListener('DOMContentLoaded', function () {
                 feedback.textContent = 'Оформляем продажу…';
             }
 
-            checkoutButton.textContent = 'Оформление…';
             renderCart();
 
             try {
                 const response = await fetch(posPage.dataset.checkoutUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': posPage.dataset.csrfToken },
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify(pendingCheckout)
                 });
                 let result = {};
                 try {
@@ -295,11 +336,16 @@ document.addEventListener('DOMContentLoaded', function () {
                     result = {};
                 }
 
-                if (!response.ok) {
+                if (!response.ok || !result.success || !Number.isSafeInteger(result.sale_id)) {
+                    if (result.error && (response.status === 400 || result.code === 'checkout_operation_conflict')) {
+                        savePendingCheckout(null);
+                    }
                     throw new Error(result.error || 'Не удалось оформить продажу. Проверьте данные и повторите попытку.');
                 }
 
-                (result.stock || []).forEach(function (stockRow) {
+                const useSavedStock = !restoredCheckout || response.headers.get('Idempotency-Replayed') !== 'true';
+                savePendingCheckout(null);
+                (useSavedStock ? result.stock || [] : []).forEach(function (stockRow) {
                     const card = productCards.find(function (productCard) {
                         const addButton = productCard.querySelector('[data-add-product]');
                         return addButton && Number.parseInt(addButton.dataset.id, 10) === stockRow.product_id;
@@ -360,12 +406,18 @@ document.addEventListener('DOMContentLoaded', function () {
                 isSubmitting = false;
                 if (feedback) {
                     feedback.className = 'pos-feedback is-error';
-                    feedback.textContent = error.message || 'Произошла ошибка при оформлении продажи.';
+                    const message = error.message || 'Произошла ошибка при оформлении продажи.';
+                    feedback.textContent = pendingCheckout ? `${message} Повторите ту же операцию.` : message;
                 }
                 renderCart();
-            } finally {
-                checkoutButton.textContent = 'Оформить продажу';
             }
         });
+    }
+    if (pendingCheckout) {
+        if (feedback) {
+            feedback.hidden = false;
+            feedback.textContent = 'Результат предыдущего оформления неизвестен. Повторите ту же операцию.';
+        }
+        renderCart();
     }
 });

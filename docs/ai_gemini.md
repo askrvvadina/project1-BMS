@@ -1,8 +1,19 @@
 # AI Business Assistant Setup
 
-Open **AI Бизнес-ассистент** from the BMS sidebar as an Admin or Manager. You can ask questions in Russian about BMS metrics, marketing, pricing, product selection, business development, and market trends. Every valid request sends Gemini a compact, current summary of the user's authorized BMS figures and a bounded excerpt of the recent conversation. Gemini uses figures that help answer the question and can combine those figures with market evidence and practical recommendations.
+Open **Бизнес-ассистент** from the BMS sidebar as an Admin or Manager. BMS routes the question locally before loading business aggregates.
 
-The visible transcript resets when the page reloads. The server keeps up to four recent turns per signed-in session for follow-ups. History expires after 30 minutes of inactivity, is kept in process memory, and is scoped to the user's current role and branch access. Signing in again starts a new conversation. Restarting the process or switching workers can also clear the available history.
+| Request | Data provided to Gemini alongside the question |
+| --- | --- |
+| General business advice | Relevant follow-up turns without BMS metrics |
+| Internal BMS analysis | Relevant sections of the authorized BMS summary and compatible follow-up turns |
+| External market research | Public evidence when available and compatible market follow-up turns |
+| Hybrid analysis | Relevant authorized BMS summary sections, compatible follow-up turns, and public evidence when available |
+
+Ambiguous requests default to a response without internal figures. To request those figures, name a BMS metric or explicitly ask for analysis using BMS data. General and market-only requests skip the aggregate lookup. An internal or hybrid request builds the existing authorized summary and selects sections for the Gemini payload. Earlier turns that used BMS metrics are excluded from general and market-only prompts.
+
+Use **Новый чат** to start a separate conversation and **История чатов** to reopen, rename or delete a saved chat. The list groups conversations by their latest activity in Bishkek. SQLite keeps completed question and answer pairs across sign-out and process restarts. A retry with the same request ID yields one saved turn. Simultaneous retries can still make an extra provider call. Deleting a conversation removes its messages. Existing in-memory chats from before phase 15 are unavailable after the upgrade.
+
+Access requires the same staff account, role and branch scope that created the conversation, plus current authorization. A manager reassigned to another branch sees only chats for their current scope. The assistant considers up to four recent turns and sends only compatible excerpts on a follow-up. Internal and hybrid questions load fresh authorized aggregates. Public search evidence can be reused from a short-lived in-process cache. SQLite stores visible messages and citation links as business data. Keep credentials and personal data out of questions and titles. Known credentials and recognizable credential formats are rejected, but arbitrary sensitive text can be hard to distinguish from ordinary questions. Database backups may contain chats deleted after the backup was taken.
 
 The summary contains month-to-date paid sales, daily trends, average checks, target attainment, and recorded expenses by branch and category. The assistant labels the difference **Оплаченная выручка минус зарегистрированные расходы**. Determining profit or loss requires full cost and tax data. The comparison window is the same number of days immediately before the current reporting period. Inventory figures reflect the current stock snapshot and include up to eight low-stock examples. Expense breakdowns include the largest 12 categories across the selected scope and five per branch. Remaining categories are combined into an explicit total.
 
@@ -29,7 +40,9 @@ $env:GEMINI_API_KEY = "your-key-from-google-ai-studio"
 .\venv\Scripts\python.exe run.py
 ```
 
-`GEMINI_MODEL` is optional. The default is `gemini-3.5-flash-lite`. To select another model available to your Gemini project, set `$env:GEMINI_MODEL = "your-model-id"` before launching BMS. Gemini uses the configured model for every request.
+`GEMINI_MODEL` is optional. The default is `gemini-3.5-flash-lite`. To select another primary model available to your Gemini project, set `$env:GEMINI_MODEL = "your-model-id"` before launching BMS.
+
+`GEMINI_FALLBACK_MODEL` is optional. When it names a different model and the primary returns HTTP 503, BMS makes one fallback attempt with the same minimized payload and the remaining time in the original request budget. Other errors, including HTTP 429 and timeouts, use the standard error handling. The BMS per-user request limit counts the submitted question once.
 
 The server also accepts these optional settings.
 
@@ -68,7 +81,7 @@ To use an API key, set `$env:TAVILY_API_KEY = "your-free-tavily-key"` before sta
 
 BMS selects public search topics and locations from predefined terms. Tavily receives the resulting query without raw questions, chat history, BMS figures, branch or employee details, or Gemini credentials. Research outside the predefined topics falls back to advice. Disabled search, provider errors, quota exhaustion, and empty results also fall back to advice with an explicit notice that current information could not be verified.
 
-BMS makes at most one basic search request per eligible question, with a five-second socket timeout and no automatic retry. A follow-up in the same session can reuse cited evidence for the same topic, region, and search type for up to 30 minutes from retrieval. A request to search again bypasses reuse. Gemini receives bounded, untrusted excerpts that match the public topic. The chat shows the web indicator and links only when the answer cites an accepted source. An undated source can describe a product without establishing that it is a current trend.
+BMS makes at most one basic search request per eligible question, with a five-second socket timeout and no automatic retry. A follow-up in the same conversation can reuse cached cited evidence for the same topic, region, and search type for up to 30 minutes from retrieval. A request to search again bypasses reuse. Gemini receives bounded, untrusted excerpts that match the public topic. The chat shows the web indicator and links only when the answer cites an accepted source. An undated source can describe a product without establishing that it is a current trend.
 
 For location-specific research, excerpts mentioning the requested public location are ranked first. The assistant treats the mention as a clue and checks what the excerpt actually supports. International data and local product listings cannot establish local demand by themselves.
 
@@ -78,17 +91,18 @@ Enable INFO logging for `app.ai_research` to diagnose skipped searches, HTTP err
 
 - The service constructs a client only when analysis is explicitly requested. It makes no startup request and performs no automatic retries (`attempts=1`), including for quota errors.
 - Gemini 3.5 Flash-Lite and Gemini 3.8 Flash run with `LOW` thinking. Thinking tokens share the answer budget. If Gemini reports `MAX_TOKENS`, the assistant asks the user to narrow the question and records the finish reason and permitted token counts in the server log. [Gemini thinking limits](https://aistudio.google.com/docs/thinking#token-limits)
-- Each request uses its own client and sends a single generation request. The assistant reports configuration, model access, quota, timeout and temporary service failures separately. Server diagnostics include status codes and failure categories without prompts, responses, raw provider errors or keys.
+- Each question uses its own client. Generation uses the primary model and may use the configured HTTP 503 fallback. The assistant reports configuration, model access, quota, timeout and temporary service failures separately. Server diagnostics include status codes and failure categories without prompts, responses, raw provider errors or keys.
 - Keep question text limited to business topics and omit customer or employee personal details and credentials.
 - Review billing and data handling for the Gemini project used by BMS. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Gemini terms](https://ai.google.dev/gemini-api/terms)
 
 ## Test in BMS
 
 1. Open `http://localhost:5000` and sign in as an Admin or Manager.
-2. Select **AI Бизнес-ассистент**. Send `Проанализируй наши расходы`, then try `Какая доля выручки ушла на аренду?` and `В каких филиалах есть товары ниже минимума?`. Compare the figures against the BMS reports and verify that new questions still work after an error.
+2. Select **Бизнес-ассистент**. Send `Проанализируй наши расходы`, then try `Какая доля выручки ушла на аренду?` and `В каких филиалах есть товары ниже минимума?`. Compare the figures against the BMS reports and verify that new questions still work after an error.
 3. Ask `Как привлечь клиентов в магазин с небольшим бюджетом?` followed by `Приведи пример.` to check general advice and continuity.
 4. Ask `Какие аксессуары для телефона сейчас в тренде?` with search disabled and after enabling Tavily. Check the notice or the linked sources below the answer.
 5. Sign in as an Employee and confirm the sidebar link is hidden and direct access to `/ai-assistant` is denied.
+6. As an Admin or Manager, ask `Сравни наши остатки с тем, какие аксессуары для телефона сейчас в тренде.` Check whether the answer distinguishes authorized stock figures from public evidence.
 
 ## Keep Secrets Out of Git
 

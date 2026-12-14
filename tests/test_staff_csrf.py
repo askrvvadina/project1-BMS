@@ -1,5 +1,6 @@
 import re
 import unittest
+from uuid import uuid4
 from datetime import date
 
 from werkzeug.security import generate_password_hash
@@ -59,6 +60,7 @@ class StaffCsrfTests(unittest.TestCase):
 
     def sale(self):
         return {
+            "operation_id": str(uuid4()),
             "branch_id": self.ids["branch"], "payment_method": "cash",
             "items": [{"product_id": self.ids["product"], "quantity": 1}],
         }

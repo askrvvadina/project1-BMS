@@ -20,6 +20,7 @@
                 </option>
                 {% endfor %}
             </select>
+            <label><input type="checkbox" name="low_stock" value="1"{% if low_stock_only %} checked{% endif %}> Только низкий остаток</label>
             <button class="secondary-btn" type="submit">Показать</button>
         </form>
     </div>
@@ -117,13 +118,13 @@
     </section>
 </div>
 
-<section class="panel-card inventory-stock-panel">
+<section class="panel-card inventory-stock-panel" id="inventory-stock">
     <div class="panel-header">
         <h3>Текущие остатки — {{ selected_branch.name }}</h3>
-        <span class="users-count">Товаров: {{ branch_inventory_rows|length }}</span>
+        <span class="users-count">Товаров: {{ stock_rows|length }}</span>
     </div>
 
-    {% if branch_inventory_rows %}
+    {% if stock_rows %}
     <div class="table-wrap">
         <table class="data-table">
             <thead>
@@ -136,7 +137,7 @@
                 </tr>
             </thead>
             <tbody>
-                {% for item in branch_inventory_rows %}
+                {% for item in stock_rows %}
                 {% if item.stock_quantity == 0 %}
                     {% set stock_status = 'Нет в наличии' %}
                     {% set stock_class = 'inactive' %}
@@ -172,7 +173,7 @@
     </div>
     {% else %}
     <div class="empty-state-box">
-        <p>В филиале {{ selected_branch.name }} пока нет добавленных товаров.</p>
+        <p>{% if low_stock_only %}В этом филиале нет товаров с низким остатком.{% else %}В филиале {{ selected_branch.name }} пока нет добавленных товаров.{% endif %}</p>
     </div>
     {% endif %}
 </section>
@@ -199,7 +200,7 @@
             <tbody>
                 {% for transaction, product_name, product_sku, branch_name in transaction_rows %}
                 <tr>
-                    <td>{{ transaction.created_at.strftime('%d.%m.%Y, %H:%M') }}</td>
+                    <td>{{ (transaction.created_at|business_datetime).strftime('%d.%m.%Y, %H:%M') }}</td>
                     <td>{{ branch_name }}</td>
                     <td>{{ product_name }}</td>
                     <td>{{ product_sku }}</td>

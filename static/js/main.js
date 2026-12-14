@@ -6,38 +6,60 @@ document.addEventListener('DOMContentLoaded', function () {
         return;
     }
 
-    const closeSidebar = function () {
-        sidebar.classList.remove('is-open');
-        sidebarToggle.setAttribute('aria-expanded', 'false');
+    const mobile = window.matchMedia('(max-width: 860px)');
+    const firstLink = sidebar.querySelector('a[href], button');
+    let lastFocused = document.activeElement;
+
+    document.addEventListener('focusin', function (event) {
+        lastFocused = event.target;
+    });
+
+    const syncSidebar = function (open, restoreFocus = false) {
+        const mobileOpen = mobile.matches && open;
+        if (mobile.matches && !mobileOpen && (restoreFocus || sidebar.contains(document.activeElement))) {
+            sidebarToggle.focus();
+        }
+        sidebar.classList.toggle('is-open', mobileOpen);
+        sidebar.inert = mobile.matches && !mobileOpen;
+        sidebarToggle.setAttribute('aria-expanded', String(!mobile.matches || mobileOpen));
+        if (mobileOpen) {
+            firstLink?.focus({ preventScroll: true });
+        }
     };
 
     sidebarToggle.addEventListener('click', function () {
-        const isOpen = sidebar.classList.toggle('is-open');
-        sidebarToggle.setAttribute('aria-expanded', String(isOpen));
+        syncSidebar(!sidebar.classList.contains('is-open'), true);
     });
 
-    const navLinks = sidebar.querySelectorAll('.nav-item');
-    navLinks.forEach(function (link) {
-        link.addEventListener('click', function () {
-            if (window.innerWidth <= 860) {
-                closeSidebar();
-            }
-        });
+    sidebar.addEventListener('click', function (event) {
+        if (mobile.matches && event.target.closest('.nav-item')) {
+            syncSidebar(false, true);
+        }
     });
 
     document.addEventListener('click', function (event) {
-        const isMobile = window.innerWidth <= 860;
         const clickInsideSidebar = sidebar.contains(event.target);
         const clickToggle = sidebarToggle.contains(event.target);
 
-        if (isMobile && sidebar.classList.contains('is-open') && !clickInsideSidebar && !clickToggle) {
-            closeSidebar();
+        if (mobile.matches && sidebar.classList.contains('is-open') && !clickInsideSidebar && !clickToggle) {
+            syncSidebar(false, true);
         }
     });
 
-    window.addEventListener('resize', function () {
-        if (window.innerWidth > 860) {
-            closeSidebar();
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && mobile.matches && sidebar.classList.contains('is-open')) {
+            event.preventDefault();
+            syncSidebar(false, true);
         }
     });
+
+    mobile.addEventListener('change', function () {
+        // CSS can hide the focused control before the media change event runs.
+        const focused = document.activeElement === document.body ? lastFocused : document.activeElement;
+        syncSidebar(false, mobile.matches && sidebar.contains(focused));
+        if (!mobile.matches && focused === sidebarToggle) {
+            firstLink?.focus();
+        }
+    });
+    syncSidebar(false);
 });

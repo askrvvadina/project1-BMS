@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from uuid import uuid4
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -183,6 +184,7 @@ class BranchInventoryPageTests(unittest.TestCase):
         checkout = client.post(
             "/sales/checkout",
             json={
+                "operation_id": str(uuid4()),
                 "items": [{"product_id": self.ids["product"], "quantity": 1}],
                 "payment_method": "cash",
                 "branch_id": self.ids["main"],

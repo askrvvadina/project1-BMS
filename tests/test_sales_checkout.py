@@ -1,6 +1,7 @@
 import hashlib
 import tempfile
 import unittest
+from uuid import uuid4
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from app import create_app, db
 from staff_session import set_staff_session
 from app.models import (
+    AuditLog,
     Branch,
     BranchInventory,
     Category,
@@ -195,9 +197,130 @@ class SalesCheckoutTests(unittest.TestCase):
         return client
 
     def submit(self, client, items, **extra):
-        payload = {"items": items, "payment_method": "cash"}
+        payload = {"items": items, "payment_method": "cash", "operation_id": str(uuid4())}
         payload.update(extra)
         return client.post("/sales/checkout", json=payload)
+
+    def test_identical_checkout_retry_returns_snapshot_without_repeating_side_effects(self):
+        with self.app.app_context():
+            db.session.get(Product, self.ids["phone"]).selling_price = Decimal("100.00")
+            db.session.commit()
+        operation_id = str(uuid4())
+        options = {"customer_id": self.ids["customer"], "operation_id": operation_id}
+        items = [{"product_id": self.ids["phone"], "quantity": 2}]
+        first = self.submit(self.client_for("employee"), items, **options)
+        self.assertEqual(first.status_code, 201, first.json)
+        self.assertNotIn("Idempotency-Replayed", first.headers)
+        with self.app.app_context():
+            alert = Notification.query.filter_by(user_id=self.ids["admin"]).one()
+            alert.is_read = True
+            db.session.commit()
+            alert_count = Notification.query.count()
+
+        retry = self.submit(self.client_for("employee"), items, **options)
+        self.assertEqual(retry.status_code, 201)
+        self.assertEqual(retry.headers["Idempotency-Replayed"], "true")
+        self.assertEqual(retry.json, first.json)
+        self.assertGreater(retry.json["earned_points"], 0)
+        with self.app.app_context():
+            sale = Sale.query.one()
+            self.assertEqual(sale.checkout_operation_id, operation_id)
+            self.assertEqual(SaleItem.query.count(), 1)
+            self.assertEqual(InventoryTransaction.query.count(), 1)
+            self.assertEqual(LoyaltyTransaction.query.count(), 1)
+            self.assertEqual(AuditLog.query.filter_by(action="sale_completed").count(), 1)
+            self.assertEqual(Notification.query.count(), alert_count)
+            self.assertTrue(Notification.query.filter_by(user_id=self.ids["admin"]).one().is_read)
+            self.assertEqual(db.session.get(BranchInventory, self.ids["phone_inventory"]).stock_quantity, 0)
+
+    def test_lost_guest_response_can_recover_receipt_and_same_claim_without_original_cookie(self):
+        operation_id = str(uuid4())
+        items = [{"product_id": self.ids["phone"], "quantity": 2}]
+        original = self.submit(self.client_for("employee"), items, operation_id=operation_id)
+        self.assertEqual(original.status_code, 201)
+        new_browser = self.client_for("employee")
+        retry = self.submit(new_browser, items, operation_id=operation_id)
+        self.assertEqual(retry.json, original.json)
+        self.assertIn("bms_guest_claim_", retry.headers["Set-Cookie"])
+        receipt = new_browser.get(retry.json["receipt_url"])
+        self.assertEqual(receipt.status_code, 200)
+        self.assertIn(b"data:image/svg+xml;base64,", receipt.data)
+        with self.app.app_context():
+            self.assertEqual(GuestLoyaltyClaim.query.count(), 1)
+            self.assertNotIn("guest_claim_qr_data_uri", Sale.query.one().checkout_result)
+        with patch("app.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(timezone.utc) + timedelta(days=14)
+            expired_retry = self.submit(new_browser, items, operation_id=operation_id)
+        self.assertEqual(expired_retry.json["sale_id"], original.json["sale_id"])
+        self.assertNotIn("guest_claim_qr_data_uri", expired_retry.json)
+        self.assertNotIn("bms_guest_claim_", expired_retry.headers.get("Set-Cookie", ""))
+
+    def test_checkout_operation_conflicts_do_not_disclose_sale(self):
+        items = [{"product_id": self.ids["case"], "quantity": 1}]
+        operation_id = str(uuid4())
+        branch_a, branch_b = self.ids["branch_a"], self.ids["branch_b"]
+        admin = self.client_for("admin")
+        first = self.submit(admin, items, branch_id=branch_a, operation_id=operation_id)
+        self.assertEqual(first.status_code, 201)
+        for client, branch, payment in ((admin, branch_a, "card"), (admin, branch_b, "cash"),
+                                        (self.client_for("manager"), branch_a, "cash")):
+            with self.subTest(branch=branch, payment=payment):
+                denied = self.submit(client, items, branch_id=branch, operation_id=operation_id, payment_method=payment)
+                self.assertEqual(denied.status_code, 409)
+                self.assertEqual(set(denied.json), {"error", "code"})
+        unauthorized = self.submit(self.app.test_client(), items, branch_id=branch_a, operation_id=operation_id)
+        self.assertEqual(unauthorized.status_code, 401)
+        fresh = self.submit(admin, items, branch_id=branch_a)
+        self.assertEqual(fresh.status_code, 201)
+        self.assertNotEqual(fresh.json["sale_id"], first.json["sale_id"])
+
+    def test_concurrent_duplicate_checkout_requests_share_one_sale(self):
+        operation_id = str(uuid4())
+        barrier = Barrier(2)
+        requests = []
+
+        def checkout(client):
+            barrier.wait(timeout=10)
+            requests.append(self.submit(client, [{"product_id": self.ids["phone"], "quantity": 2}],
+                                        operation_id=operation_id))
+
+        threads = [Thread(target=checkout, args=(self.client_for("employee"),)) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        self.assertEqual([response.status_code for response in requests], [201, 201])
+        self.assertEqual(requests[0].json, requests[1].json)
+        self.assertEqual(sum("Idempotency-Replayed" in response.headers for response in requests), 1)
+        with self.app.app_context():
+            self.assertEqual(Sale.query.count(), 1)
+            self.assertEqual(InventoryTransaction.query.count(), 1)
+            self.assertEqual(GuestLoyaltyClaim.query.count(), 1)
+            self.assertEqual(AuditLog.query.filter_by(action="sale_completed").count(), 1)
+
+    def test_checkout_replay_rechecks_employee_branch_assignment(self):
+        operation_id = str(uuid4())
+        items = [{"product_id": self.ids["phone"], "quantity": 1}]
+        client = self.client_for("employee")
+        first = self.submit(client, items, operation_id=operation_id)
+        self.assertEqual(first.status_code, 201)
+        with self.app.app_context():
+            employee = db.session.get(User, self.ids["employee"]).employee
+            employee.branch_id = next(branch for branch in (self.ids["branch_a"], self.ids["branch_b"])
+                                      if branch != first.json["branch_id"])
+            db.session.commit()
+        retry = self.submit(client, items, operation_id=operation_id)
+        self.assertEqual(retry.status_code, 409)
+        self.assertNotIn("sale_id", retry.json)
+        self.assertEqual(client.get(first.json["receipt_url"]).status_code, 403)
+
+    def test_missing_or_invalid_checkout_operation_is_rejected(self):
+        client = self.client_for("employee")
+        payload = {"items": [{"product_id": self.ids["phone"], "quantity": 1}], "payment_method": "cash"}
+        for body in (payload, {**payload, "operation_id": "not-a-uuid"}):
+            self.assertEqual(client.post("/sales/checkout", json=body).status_code, 400)
+        with self.app.app_context():
+            self.assertEqual(Sale.query.count(), 0)
 
     def test_employee_branch_and_admin_manager_sales(self):
         employee_client = self.client_for("employee")
@@ -948,7 +1071,7 @@ class SalesCheckoutTests(unittest.TestCase):
         with patch("app.discover_local_ipv4") as discover:
             checkout = client.post(
                 "/sales/checkout",
-                json={"items": [{"product_id": self.ids["phone"], "quantity": 1}], "payment_method": "cash"},
+                json={"operation_id": str(uuid4()), "items": [{"product_id": self.ids["phone"], "quantity": 1}], "payment_method": "cash"},
                 base_url="http://192.168.1.25:5000",
             )
         discover.assert_not_called()
@@ -1043,8 +1166,8 @@ class SalesCheckoutTests(unittest.TestCase):
             "payment_method": "cash",
             "branch_id": self.ids["branch_a"],
         }
-        self.assertEqual(client.post("/sales/checkout", json=payload).status_code, 201)
-        self.assertEqual(client.post("/sales/checkout", json=payload).status_code, 201)
+        self.assertEqual(client.post("/sales/checkout", json={**payload, "operation_id": str(uuid4())}).status_code, 201)
+        self.assertEqual(client.post("/sales/checkout", json={**payload, "operation_id": str(uuid4())}).status_code, 201)
 
         with self.app.app_context():
             notifications = Notification.query.filter(
@@ -1070,6 +1193,7 @@ class SalesCheckoutTests(unittest.TestCase):
             self.assertEqual(other_branch_notifications, [])
 
     def test_failure_after_stock_update_rolls_back_everything(self):
+        operation_id = str(uuid4())
         with self.app.app_context():
             db.session.get(Product, self.ids["phone"]).selling_price = Decimal("100.00")
             db.session.commit()
@@ -1090,7 +1214,9 @@ class SalesCheckoutTests(unittest.TestCase):
                 [{"product_id": self.ids["phone"], "quantity": 2}],
                 branch_id=self.ids["branch_a"],
                 customer_id=self.ids["customer"],
+                operation_id=operation_id,
             )
+
         finally:
             event.remove(Session, "before_flush", fail_sale_out_flush)
 
@@ -1107,6 +1233,13 @@ class SalesCheckoutTests(unittest.TestCase):
                 ).stock_quantity,
                 2,
             )
+
+        retry = self.submit(self.client_for("employee"), [{"product_id": self.ids["phone"], "quantity": 2}],
+                            branch_id=self.ids["branch_a"], customer_id=self.ids["customer"], operation_id=operation_id)
+        self.assertEqual(retry.status_code, 201)
+        self.assertNotIn("Idempotency-Replayed", retry.headers)
+        with self.app.app_context():
+            self.assertEqual(Sale.query.one().checkout_operation_id, operation_id)
 
     def test_guest_claim_failure_rolls_back_sale_inventory_and_cookie(self):
         def fail_claim_flush(session, flush_context, instances):

@@ -11,8 +11,8 @@
 {% block content %}
 <section class="sales-history-page">
     <form class="sales-filters panel-card" method="get" action="{{ url_for('audit_log') }}">
-        <label>С даты (UTC)<input type="date" name="date_from" value="{{ filters.date_from }}"></label>
-        <label>По дату (UTC)<input type="date" name="date_to" value="{{ filters.date_to }}"></label>
+        <label>С даты (Бишкек)<input type="date" name="date_from" value="{{ filters.date_from }}"></label>
+        <label>По дату (Бишкек)<input type="date" name="date_to" value="{{ filters.date_to }}"></label>
         <label>Пользователь
             <select name="user_id">
                 <option value="">Все пользователи</option>
@@ -46,11 +46,12 @@
     {% if rows %}
     <div class="table-wrap">
         <table class="data-table">
-            <thead><tr><th>Дата и время (UTC)</th><th>Пользователь</th><th>Роль</th><th>Действие</th><th>Объект</th><th>Филиал</th><th>Описание</th></tr></thead>
+            <thead><tr><th>Дата и время (Бишкек)</th><th>Пользователь</th><th>Роль</th><th>Действие</th><th>Объект</th><th>Филиал</th><th>Описание</th></tr></thead>
             <tbody>
                 {% for entry, branch_name in rows %}
                 <tr>
-                    <td>{{ entry.created_at.strftime('%d.%m.%Y %H:%M:%S') }}</td>
+                    {% set local_time = entry.created_at|business_datetime %}
+                    <td><time datetime="{{ local_time.isoformat() }}">{{ local_time.strftime('%d.%m.%Y %H:%M:%S') }}</time></td>
                     <td>
                         {% if entry.actor_name %}
                             {{ entry.actor_name }}{% if entry.actor_user_id is not none %} #{{ entry.actor_user_id }}{% endif %}

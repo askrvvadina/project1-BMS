@@ -1,7 +1,8 @@
-from datetime import datetime, timedelta, date
+from datetime import timedelta, date
 from decimal import Decimal
 
 from sqlalchemy import and_
+from app.reporting_dates import BUSINESS_UTC_OFFSET_HOURS, business_today, sale_date_conditions
 
 ZERO = Decimal("0.00")
 
@@ -10,28 +11,20 @@ def calculate_financial_summary(date_from=None, date_to=None, branch_id=None):
     """Calculate reusable operational totals for the selected period and branch."""
     from app import models
 
-    sales_query = models.Sale.query
-    if date_from is not None:
-        sales_query = sales_query.filter(
-            models.Sale.created_at >= datetime.combine(date_from, datetime.min.time())
-        )
-    if date_to is not None:
-        sales_query = sales_query.filter(
-            models.Sale.created_at < datetime.combine(
-                date_to + timedelta(days=1), datetime.min.time()
-            )
-        )
+    sales_query = models.Sale.query.filter(*sale_date_conditions(models.Sale.created_at, date_from, date_to))
     if branch_id is not None:
         sales_query = sales_query.filter(models.Sale.branch_id == branch_id)
 
     gross_sales = ZERO
     loyalty_discounts = ZERO
+    sales_count = 0
     for total_amount, discount in sales_query.with_entities(
         models.Sale.total_amount,
         models.Sale.discount,
-    ):
-        gross_sales += Decimal(str(total_amount if total_amount is not None else ZERO))
-        loyalty_discounts += Decimal(str(discount if discount is not None else ZERO))
+    ).yield_per(2000):
+        gross_sales += total_amount if total_amount is not None else ZERO
+        loyalty_discounts += discount if discount is not None else ZERO
+        sales_count += 1
 
     expenses_query = models.Expense.query
     if date_from is not None:
@@ -42,7 +35,7 @@ def calculate_financial_summary(date_from=None, date_to=None, branch_id=None):
         expenses_query = expenses_query.filter(models.Expense.branch_id == branch_id)
 
     total_expenses = sum(
-        (Decimal(amount) for (amount,) in expenses_query.with_entities(models.Expense.amount)),
+        (amount for (amount,) in expenses_query.with_entities(models.Expense.amount).yield_per(2000)),
         ZERO,
     )
     actual_paid_sales = gross_sales - loyalty_discounts
@@ -51,6 +44,7 @@ def calculate_financial_summary(date_from=None, date_to=None, branch_id=None):
         "gross_sales": gross_sales.quantize(Decimal("0.01")),
         "loyalty_discounts": loyalty_discounts.quantize(Decimal("0.01")),
         "actual_paid_sales": actual_paid_sales.quantize(Decimal("0.01")),
+        "sales_count": sales_count,
         "total_expenses": total_expenses.quantize(Decimal("0.01")),
         "operational_difference": (actual_paid_sales - total_expenses).quantize(Decimal("0.01")),
     }
@@ -58,20 +52,16 @@ def calculate_financial_summary(date_from=None, date_to=None, branch_id=None):
 
 def calculate_daily_sales_revenue(start_date=None, end_date=None, branch_id=None):
     """Return actual paid revenue grouped by day for the selected 30-day window."""
-    from app import models
-
-    end_date = end_date or date.today()
+    end_date = end_date or business_today()
     if start_date is None:
         start_date = end_date - timedelta(days=29)
-    if start_date > end_date:
-        start_date = end_date
     period_values = calculate_period_sales_revenue(
-        models.Sale.created_at,
-        "%Y-%m-%d",
-        datetime.combine(start_date, datetime.min.time()),
-        datetime.combine(end_date + timedelta(days=1), datetime.min.time()),
-        branch_id,
+        "%Y-%m-%d", start_date, end_date, branch_id,
     )
+    return _daily_sales_chart(period_values, start_date, end_date)
+
+
+def _daily_sales_chart(period_values, start_date, end_date):
     labels = []
     values = []
     current = start_date
@@ -87,20 +77,16 @@ def calculate_monthly_sales_revenue(start_date=None, end_date=None, branch_id=No
     """Return actual paid revenue grouped by month for the selected 12-month window."""
     from app import models
 
-    end_date = end_date or date.today()
+    end_date = end_date or business_today()
     month_index = end_date.year * 12 + end_date.month - 1
     if start_date is None:
         start_month_index = month_index - 11
     else:
         start_month_index = start_date.year * 12 + start_date.month - 1
     start_year, zero_based_month = divmod(start_month_index, 12)
-    start_date = date(start_year, zero_based_month + 1, 1)
+    start_date = start_date or date(start_year, zero_based_month + 1, 1)
     period_values = calculate_period_sales_revenue(
-        models.Sale.created_at,
-        "%Y-%m",
-        datetime.combine(start_date, datetime.min.time()),
-        datetime.combine(end_date + timedelta(days=1), datetime.min.time()),
-        branch_id,
+        "%Y-%m", start_date, end_date, branch_id,
     )
     month_names = (
         "январь", "февраль", "март", "апрель", "май", "июнь",
@@ -121,19 +107,30 @@ def calculate_monthly_sales_revenue(start_date=None, end_date=None, branch_id=No
     return {"labels": labels, "values": values}
 
 
-def calculate_period_sales_revenue(created_at_column, period_format, start_at, end_at, branch_id=None):
-    """Aggregate gross sales less loyalty discounts in SQL, then group by period."""
+def _period_sales_totals(period_format, start_date, end_date):
     from app import db, models
 
-    period = db.func.strftime(period_format, created_at_column).label("period")
+    created_at = models.Sale.created_at
+    # SQLite rounds fractional seconds during strftime. Drop them for grouping
+    # so the last microsecond stays in the same day as the UTC range filter.
+    period = db.func.strftime(
+        period_format, db.func.substr(created_at, 1, 19), f"+{BUSINESS_UTC_OFFSET_HOURS} hours",
+    ).label("period")
     query = db.session.query(
         period,
         db.func.coalesce(db.func.sum(models.Sale.total_amount), 0),
         db.func.coalesce(db.func.sum(models.Sale.discount), 0),
     ).filter(
-        models.Sale.created_at >= start_at,
-        models.Sale.created_at < end_at,
+        *sale_date_conditions(created_at, start_date, end_date),
     )
+    return query, period
+
+
+def calculate_period_sales_revenue(period_format, start_date, end_date, branch_id=None):
+    """Aggregate gross sales less loyalty discounts in SQL, then group by period."""
+    from app import models
+
+    query, period = _period_sales_totals(period_format, start_date, end_date)
     if branch_id is not None:
         query = query.filter(models.Sale.branch_id == branch_id)
     result = {}
@@ -142,6 +139,24 @@ def calculate_period_sales_revenue(created_at_column, period_format, start_at, e
         discount_decimal = Decimal(str(discount))
         result[period_key] = gross_decimal - discount_decimal
     return result
+
+
+def calculate_daily_sales_charts_by_branch(branch_ids, start_date, end_date):
+    """Return the same daily chart series for each authorized branch in one query."""
+    from app import models
+
+    if not branch_ids:
+        return {}
+    branch_id = models.Sale.branch_id
+    query, period = _period_sales_totals("%Y-%m-%d", start_date, end_date)
+    rows = query.add_columns(branch_id).filter(branch_id.in_(branch_ids)).group_by(branch_id, period)
+    totals = {selected_id: {} for selected_id in branch_ids}
+    for key, gross, discount, selected_id in rows:
+        totals[selected_id][key] = Decimal(str(gross)) - Decimal(str(discount))
+    return {
+        selected_id: _daily_sales_chart(period_values, start_date, end_date)
+        for selected_id, period_values in totals.items()
+    }
 
 
 def calculate_branch_performance(
@@ -186,15 +201,8 @@ def calculate_branch_performance(
     if not normalized_scope:
         return []
 
-    sale_conditions = [models.Sale.branch_id == models.Branch.id]
-    if date_from is not None:
-        sale_conditions.append(
-            models.Sale.created_at >= datetime.combine(date_from, datetime.min.time())
-        )
-    if date_to is not None:
-        sale_conditions.append(
-            models.Sale.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time())
-        )
+    sale_conditions = [models.Sale.branch_id == models.Branch.id,
+                       *sale_date_conditions(models.Sale.created_at, date_from, date_to)]
 
     paid_amount = models.Sale.total_amount - db.func.coalesce(models.Sale.discount, 0)
     rows = db.session.query(
@@ -230,6 +238,15 @@ def calculate_branch_performance(
     return performance
 
 
+def _report_sale_ids(date_from, date_to, branch_id):
+    from app import db, models
+
+    query = db.select(models.Sale.id).where(*sale_date_conditions(models.Sale.created_at, date_from, date_to))
+    if branch_id is not None:
+        query = query.where(models.Sale.branch_id == branch_id)
+    return query
+
+
 def calculate_top_products(limit=5, branch_id=None, date_from=None, date_to=None):
     """Return products ranked by units sold from completed sales."""
     from app import db, models
@@ -244,15 +261,9 @@ def calculate_top_products(limit=5, branch_id=None, date_from=None, date_to=None
         ).label("gross_sales"),
     ).join(
         models.SaleItem, models.SaleItem.product_id == models.Product.id,
-    ).join(
-        models.Sale, models.Sale.id == models.SaleItem.sale_id,
+    ).filter(
+        models.SaleItem.sale_id.in_(_report_sale_ids(date_from, date_to, branch_id)),
     )
-    if branch_id is not None:
-        query = query.filter(models.Sale.branch_id == branch_id)
-    if date_from is not None:
-        query = query.filter(models.Sale.created_at >= datetime.combine(date_from, datetime.min.time()))
-    if date_to is not None:
-        query = query.filter(models.Sale.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
 
     rows = query.group_by(
         models.Product.id,
@@ -285,17 +296,11 @@ def calculate_category_sales(branch_id=None, date_from=None, date_to=None):
         ).label("gross_sales"),
     ).select_from(models.SaleItem).join(
         models.Product, models.Product.id == models.SaleItem.product_id,
-    ).join(
-        models.Sale, models.Sale.id == models.SaleItem.sale_id,
     ).outerjoin(
         models.Category, models.Category.id == models.Product.category_id,
+    ).filter(
+        models.SaleItem.sale_id.in_(_report_sale_ids(date_from, date_to, branch_id)),
     )
-    if branch_id is not None:
-        query = query.filter(models.Sale.branch_id == branch_id)
-    if date_from is not None:
-        query = query.filter(models.Sale.created_at >= datetime.combine(date_from, datetime.min.time()))
-    if date_to is not None:
-        query = query.filter(models.Sale.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
 
     category_name_expression = db.func.coalesce(models.Category.name, "Без категории")
     rows = query.group_by(category_name_expression).order_by(category_name_expression.asc()).all()

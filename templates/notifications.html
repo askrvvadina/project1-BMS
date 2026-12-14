@@ -31,8 +31,9 @@
                         {% elif notification.resolved_at %}Устранено
                         {% else %}Активно{% endif %}
                     </span>
-                    <time datetime="{{ notification.created_at.isoformat() }}">
-                        {{ notification.created_at.strftime('%d.%m.%Y, %H:%M') }}
+                    {% set local_time = notification.created_at|business_datetime %}
+                    <time datetime="{{ local_time.isoformat() }}">
+                        {{ local_time.strftime('%d.%m.%Y, %H:%M') }}
                     </time>
                 </div>
                 {% set message = notification.message %}

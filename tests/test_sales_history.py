@@ -1,6 +1,7 @@
 import re
 import tempfile
 import unittest
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -200,7 +201,7 @@ class SalesHistoryTests(unittest.TestCase):
         receipt = response.get_data(as_text=True)
         for expected in (
             f"Продажа №{sale_id}",
-            "04.05.2026 15:30:12",
+            "04.05.2026 21:30:12",
             "Branch B",
             "history-manager",
             "History customer",
@@ -299,7 +300,7 @@ class SalesHistoryTests(unittest.TestCase):
     def test_payment_and_inclusive_date_range_filters(self):
         matching_sale = self.make_sale(
             self.ids["branch_a"],
-            datetime(2026, 5, 11, 23, 59, 59),
+            datetime(2026, 5, 11, 17, 59, 59),
             payment_method="card",
         )
         self.make_sale(
@@ -363,6 +364,7 @@ class SalesHistoryTests(unittest.TestCase):
         response = employee.post(
             "/sales/checkout",
             json={
+                "operation_id": str(uuid4()),
                 "items": [{"product_id": self.ids["product_a"], "quantity": 2}],
                 "payment_method": "cash",
                 "branch_id": self.ids["branch_a"],

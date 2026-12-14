@@ -33,7 +33,9 @@
 - As an Admin, I want to search, sort, and filter employees so that I can quickly find the required employee.
 - As an Admin, I want to view an employee profile so that I can see detailed information about an employee.
 
-### Shift Management
+### Shift Management (deferred)
+
+Scheduling is a backlog item. The staff sidebar omits Shifts, and the existing direct route displays the deferred status.
 
 - As an Admin, I want to create work schedules so that employee shifts can be planned.
 - As an Admin, I want to assign an employee to a specific date and time so that work responsibilities are scheduled.
@@ -133,7 +135,9 @@
 - As a Manager, I want to search, sort, and filter employees so that I can quickly find the required employee.
 - As a Manager, I want to view an employee profile so that I can see detailed information about an employee.
 
-### Shift Management
+### Shift Management (deferred)
+
+The scheduling stories below describe future work.
 
 - As a Manager, I want to create work schedules so that employee shifts can be planned.
 - As a Manager, I want to assign employees to specific dates and times so that work responsibilities are scheduled.
@@ -204,7 +208,9 @@
 - As an Employee, I want to view and edit my profile so that I can keep my information up to date.
 - As an Employee, I want to change my password so that I can maintain the security of my account.
 
-### My Shifts
+### My Shifts (deferred)
+
+Employee self-service scheduling is a backlog item.
 
 - As an Employee, I want to view my assigned shifts so that I know when I am scheduled to work.
 - As an Employee, I want to see the date, time, and status of my shifts so that I can track my work schedule.
@@ -224,3 +230,9 @@
 - As an Employee, I want to view the product information available to my role so that I can process sales correctly.
 - As an Employee, I want to search for products so that I can quickly find the required item.
 - As an Employee, I want to view available stock quantities so that I know whether a product can be sold.
+
+## 4. Customer portal
+
+- As a new customer, I can register with a phone number absent from the customer database.
+- As an activated customer, I can sign in to see my loyalty balance and recent bonus transactions and claim an eligible guest purchase using its receipt QR code.
+- As an existing POS customer, I want to activate my existing record after proving ownership. Staff-assisted activation awaits approval of the [ownership verification policy](customer_activation_proposal.md).

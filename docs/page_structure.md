@@ -27,10 +27,9 @@
 - Edit Employee
 - Employee Profile
 
-### Shifts
-- Shift Schedule
-- Create Shift
-- Edit Shift
+### Shifts (deferred)
+
+The staff sidebar omits Shifts. The existing `/shifts` route displays the deferred status to Admins and Managers.
 
 ### Products
 - Products List
@@ -80,7 +79,6 @@
 ### Account
 - My Profile
 - Change Password
-- My Shifts
 
 
 
@@ -114,11 +112,6 @@ Dashboard
 │   ├── Create Employee
 │   └── Employee Profile
 │       └── Edit Employee
-│
-├── Shifts
-│   ├── Shift Schedule
-│   ├── Create Shift
-│   └── Edit Shift
 │
 ├── Products
 │   ├── Products List
@@ -167,8 +160,7 @@ Dashboard
 │
 └── Account
     ├── My Profile
-    ├── Change Password
-    └── My Shifts
+    └── Change Password
 
 ## Navigation by Role
 
@@ -178,7 +170,6 @@ Dashboard
 Users
 Branches
 Employees
-Shifts
 Products
 Categories
 Inventory
@@ -194,7 +185,6 @@ Profile
 
 Dashboard
 Employees
-Shifts
 Products
 Categories
 Inventory
@@ -206,6 +196,5 @@ Profile
 ### Employee
 
 Sales
-My Shifts
 Products (read-only)
 Profile

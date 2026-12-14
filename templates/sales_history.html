@@ -64,7 +64,7 @@
                     {% for sale, branch, seller, customer in sales %}
                     <tr>
                         <td>#{{ sale.id }}</td>
-                        <td>{{ sale.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
+                        <td>{{ (sale.created_at|business_datetime).strftime('%d.%m.%Y %H:%M') }}</td>
                         <td>{{ branch.name }}</td>
                         <td>{{ seller.username if seller else 'Не указан' }}</td>
                         <td>{{ customer.name if customer else 'Без клиента' }}</td>

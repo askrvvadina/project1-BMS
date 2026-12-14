@@ -1,7 +1,7 @@
 """Prepare compact, authorized business data for the AI assistant."""
 
 from collections import Counter, defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from app import db
@@ -11,12 +11,12 @@ from app.financial import (
     calculate_low_stock,
     calculate_period_sales_revenue,
 )
-from app.models import Branch, BranchInventory, BranchSalesTarget, Expense, ExpenseCategory, Sale, User
+from app.models import Branch, BranchInventory, BranchSalesTarget, Expense, ExpenseCategory, User
+from app.reporting_dates import MIN_REPORT_DATE, business_today, validate_reporting_period
 from app.sales_targets import DEFAULT_DAILY_TARGET
-from app.branch_reports import calculate_monthly_branch_sales_comparison
+from app.branch_reports import summarize_branch_targets
 
 ZERO = Decimal("0.00")
-MAX_CONTEXT_PERIOD_DAYS = 366
 EXPENSE_CATEGORY_LIMIT = 12
 BRANCH_EXPENSE_CATEGORY_LIMIT = 5
 LOW_STOCK_ITEM_LIMIT = 8
@@ -76,20 +76,21 @@ def _category_totals(category_amounts, limit):
 def _expense_breakdown(start, end, branch_ids):
     category_name = db.func.coalesce(ExpenseCategory.name, Expense.category)
     rows = db.session.query(
-        Expense.branch_id, category_name, db.func.sum(Expense.amount), db.func.count(Expense.id),
+        Expense.branch_id, category_name, Expense.amount,
     ).outerjoin(ExpenseCategory, Expense.category_id == ExpenseCategory.id).filter(
         Expense.branch_id.in_(branch_ids), Expense.date.between(start, end),
-    ).group_by(Expense.branch_id, category_name).all()
+    ).yield_per(500)
 
     branch_amounts = defaultdict(Decimal)
     branch_counts = Counter()
     category_amounts = defaultdict(Decimal)
-    branch_categories = defaultdict(dict)
-    for branch_id, category, amount, count in rows:
+    branch_categories = defaultdict(Counter)
+    # Sum the same row-level Decimal values shown on expense pages.
+    for branch_id, category, amount in rows:
         branch_amounts[branch_id] += amount
-        branch_counts[branch_id] += count
+        branch_counts[branch_id] += 1
         category_amounts[category] += amount
-        branch_categories[branch_id][category] = amount
+        branch_categories[branch_id][category] += amount
 
     return branch_amounts, branch_counts, category_amounts, branch_categories
 
@@ -120,7 +121,7 @@ def _inventory_snapshot(as_of, branches, branch_id):
 
 
 def _previous_period(start, days, branch_ids, branch_id):
-    if not branch_ids or start.toordinal() <= days:
+    if not branch_ids or (start - MIN_REPORT_DATE).days < days:
         return None
     previous_start = start - timedelta(days=days)
     previous_end = start - timedelta(days=1)
@@ -166,11 +167,8 @@ def build_ai_context(actor, start_date, end_date, branch_id=None):
 
     period_start = _validated_date(start_date, "Start date")
     period_end = _validated_date(end_date, "End date")
-    if period_start > period_end:
-        raise ValueError("Start date must be on or before end date.")
+    validate_reporting_period(period_start, period_end)
     period_days = (period_end - period_start).days + 1
-    if period_days > MAX_CONTEXT_PERIOD_DAYS:
-        raise ValueError(f"Date range cannot exceed {MAX_CONTEXT_PERIOD_DAYS} days.")
 
     branches = Branch.query
     # Unassigned managers have network reporting access in BMS. A persisted
@@ -228,22 +226,19 @@ def build_ai_context(actor, start_date, end_date, branch_id=None):
         **_category_totals(expense_categories, EXPENSE_CATEGORY_LIMIT),
     }
 
-    comparison = calculate_monthly_branch_sales_comparison(
-        selected_branches,
-        period_start.year,
-        period_start.month,
-        reporting_date=period_end,
-        start_date=period_start,
-        end_date=period_end,
-    )
     sales_by_branch = {row["branch_id"]: row for row in branch_sales}
     target_rows = BranchSalesTarget.query.filter(
         BranchSalesTarget.branch_id.in_(selected_branch_ids)
     ).all() if selected_branch_ids else []
     targets_by_branch_id = {row.branch_id: row for row in target_rows}
+    comparison_rows, network_targets = summarize_branch_targets(
+        selected_branches, targets_by_branch_id,
+        {row["branch_id"]: row["actual_paid_revenue"] for row in branch_sales},
+        period_start, period_end,
+    )
 
     branch_comparisons = []
-    for row in comparison["branch_rows"]:
+    for row in comparison_rows:
         sales = sales_by_branch.get(row["branch_id"], {})
         configured_target = targets_by_branch_id.get(row["branch_id"])
         daily_target = Decimal(str(
@@ -270,11 +265,7 @@ def build_ai_context(actor, start_date, end_date, branch_id=None):
 
     period_values = (
         calculate_period_sales_revenue(
-            Sale.created_at,
-            "%Y-%m-%d",
-            datetime.combine(period_start, time.min),
-            datetime.combine(period_end + timedelta(days=1), time.min),
-            selected_branch_id,
+            "%Y-%m-%d", period_start, period_end, selected_branch_id,
         )
         if selected_branch_ids
         else {}
@@ -288,7 +279,6 @@ def build_ai_context(actor, start_date, end_date, branch_id=None):
         })
         current_day += timedelta(days=1)
 
-    network_targets = comparison["network_totals"]
     daily_target_total = sum(
         (Decimal(row["daily_target"]) for row in branch_comparisons), ZERO
     ).quantize(Decimal("0.01"))
@@ -328,7 +318,7 @@ def build_ai_context(actor, start_date, end_date, branch_id=None):
         "expenses": expenses,
         "operating_result": _money(financials["operational_difference"]),
         "previous_period": _previous_period(period_start, period_days, selected_branch_ids, selected_branch_id),
-        "inventory": _inventory_snapshot(date.today(), selected_branches, selected_branch_id),
+        "inventory": _inventory_snapshot(business_today(), selected_branches, selected_branch_id),
         "branch_comparisons": branch_comparisons,
         "daily_sales_trend": daily_sales_trend,
         "data_limitations": limitations,

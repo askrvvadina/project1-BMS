@@ -2,6 +2,7 @@ import os
 import re
 import hmac
 import hashlib
+import json
 import ipaddress
 import secrets
 import socket
@@ -20,11 +21,15 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.guest_loyalty import (
-    create_claim_token,
+    checkout_claim_token,
     hash_claim_token,
     make_claim_qr_data_uri,
 )
 from app.loyalty import calculate_earned_points, calculate_redemption_limit
+from app.reporting_dates import (
+    ReportingDateError, business_datetime, business_today, parse_reporting_period,
+    sale_date_conditions,
+)
 from app.financial import (
     calculate_branch_performance,
     calculate_category_sales,
@@ -42,7 +47,7 @@ from app.sales_targets import (
     calculate_branch_target_progress,
     update_branch_sales_targets,
 )
-from app.audit import add_audit, audit_page, audit_values, log_security_event
+from app.audit import add_audit, audit_page, audit_values, log_security_event, recent_business_actions
 
 
 def discover_local_ipv4():
@@ -85,7 +90,7 @@ UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # The portal and AI Assistant validate their own tokens. Guest claim validation
 # uses its claim token without staff credentials, and staff registration is closed.
 STAFF_CSRF_EXCLUDED_ENDPOINTS = {
-    "ai_assistant", "customer_portal_register", "customer_portal_login",
+    "ai_assistant", "ai_chat_collection", "ai_chat", "customer_portal_register", "customer_portal_login",
     "customer_portal_logout", "customer_portal_claim", "guest_loyalty_claim_validate", "register",
 }
 
@@ -309,6 +314,7 @@ def create_app(config=None):
             raise ValueError(f"{setting} must be a positive integer.")
 
     db.init_app(app)
+    app.add_template_filter(business_datetime, "business_datetime")
 
     @app.errorhandler(403)
     def forbidden(error):
@@ -464,11 +470,37 @@ def create_app(config=None):
             and hmac.compare_digest(expected.encode(), submitted.encode())
         )
 
+    def portal_customer_conditions():
+        customer_id = session.get("customer_id")
+        version = session.get("customer_session_version")
+        if type(customer_id) is not int or not 1 <= customer_id <= MAX_RECORD_ID or not isinstance(version, str) or not version:
+            return (db.false(),)
+        return (
+            models.Customer.id == customer_id, models.Customer.portal_session_version == version,
+            models.Customer.password_hash.is_not(None), models.Customer.password_hash != "",
+        )
+
+    def clear_portal_session():
+        for key in ("customer_id", "customer_session_version", "portal_csrf_token"):
+            session.pop(key, None)
+
+    def portal_session_is_current():
+        if "customer_id" not in session:
+            return False
+        # Keep the authorization read outside the unit of work used to redeem a claim.
+        with db.engine.connect() as connection:
+            valid = connection.scalar(select(models.Customer.id).where(*portal_customer_conditions())) is not None
+        if not valid:
+            clear_portal_session()
+        return valid
+
+    def current_portal_customer():
+        return db.session.scalar(select(models.Customer).where(*portal_customer_conditions()))
+
     def customer_login_required(view):
         @wraps(view)
         def wrapped_view(*args, **kwargs):
-            customer_id = session.get("customer_id")
-            if type(customer_id) is not int or customer_id < 1:
+            if not portal_session_is_current():
                 return redirect(url_for("customer_portal_login"))
             return view(*args, **kwargs)
 
@@ -532,8 +564,10 @@ def create_app(config=None):
                 return f"http://{local_ipv4}{port}"
         return None
 
-    def resolve_management_branch(explicit_branch_id=None):
-        branches = models.Branch.query.order_by(models.Branch.name.asc()).all()
+    def resolve_management_branch(explicit_branch_id=None, *, branches=None):
+        if branches is None:
+            branches = models.Branch.query.order_by(models.Branch.name.asc()).all()
+        branches_by_id = {branch.id: branch for branch in branches}
         has_explicit_branch = (
             explicit_branch_id is not None
             and str(explicit_branch_id).strip() != ""
@@ -546,11 +580,7 @@ def create_app(config=None):
             except ValueError:
                 parsed_branch_id = -1
 
-            selected_branch = (
-                models.Branch.query.filter_by(id=parsed_branch_id).first()
-                if parsed_branch_id > 0
-                else None
-            )
+            selected_branch = branches_by_id.get(parsed_branch_id)
             if selected_branch is not None:
                 session["management_branch_id"] = selected_branch.id
                 return selected_branch, False
@@ -563,11 +593,7 @@ def create_app(config=None):
             except (TypeError, ValueError):
                 parsed_stored_branch_id = -1
 
-            stored_branch = (
-                models.Branch.query.filter_by(id=parsed_stored_branch_id).first()
-                if parsed_stored_branch_id > 0
-                else None
-            )
+            stored_branch = branches_by_id.get(parsed_stored_branch_id)
             if stored_branch is not None:
                 return stored_branch, invalid_explicit_branch
             session.pop("management_branch_id", None)
@@ -822,6 +848,20 @@ def create_app(config=None):
         db.session.commit()
         click.echo("Staff role updated.")
 
+    def dashboard_reporting_period():
+        today = business_today()
+        default_start = today.replace(day=1) - timedelta(days=334)
+        start_value = request.args.get("start_date", default_start.isoformat()).strip()
+        end_value = request.args.get("end_date", today.isoformat()).strip()
+        try:
+            date_from, date_to = parse_reporting_period(
+                start_value or default_start.isoformat(), end_value or today.isoformat(),
+            )
+        except ReportingDateError as error:
+            flash(f"Некорректный диапазон дат. {error.localized} Показан период по умолчанию.", "error")
+            return today, default_start, today, start_value, end_value
+        return today, date_from, date_to, date_from.isoformat(), date_to.isoformat()
+
     @app.route("/")
     @login_required
     @role_required("admin", "manager", "employee")
@@ -860,31 +900,7 @@ def create_app(config=None):
                 else:
                     branch_id = selected_branch.id
 
-        today = date.today()
-        default_start = today.replace(day=1)
-        try:
-            default_start = (datetime(today.year, today.month, 1) - timedelta(days=334)).date()
-        except ValueError:
-            default_start = today - timedelta(days=334)
-        start_value = request.args.get("start_date", default_start.isoformat()).strip()
-        end_value = request.args.get("end_date", today.isoformat()).strip()
-        invalid_dates = False
-        try:
-            date_from = date.fromisoformat(start_value)
-        except (TypeError, ValueError):
-            date_from = default_start
-            invalid_dates = True
-        try:
-            date_to = date.fromisoformat(end_value)
-        except (TypeError, ValueError):
-            date_to = today
-            invalid_dates = True
-        if date_from > date_to:
-            invalid_dates = True
-        if invalid_dates:
-            date_from = default_start
-            date_to = today
-            flash("Некорректный диапазон дат. Исправьте начальную и конечную даты.", "error")
+        today, date_from, date_to, start_value, end_value = dashboard_reporting_period()
 
         chart_start_date = date_from
         chart_end_date = date_to
@@ -895,23 +911,24 @@ def create_app(config=None):
         financial_summary = calculate_financial_summary(
             date_from=date_from, date_to=date_to, branch_id=branch_id
         )
-        sales_query = models.Sale.query.filter(
-            models.Sale.created_at >= datetime.combine(date_from, datetime.min.time()),
-            models.Sale.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()),
+        # Inventory assignments have no active flag. A current row, including
+        # one with zero stock, is the same catalog position the POS displays.
+        products_query = db.session.query(db.func.count(db.distinct(models.BranchInventory.product_id))).select_from(
+            models.BranchInventory,
+        ).join(
+            models.Product, models.Product.id == models.BranchInventory.product_id,
         )
-        products_query = models.Product.query
         employees_query = models.Employee.query.filter(
             db.func.lower(models.Employee.status) == "active"
         )
         if branch_id is not None:
-            sales_query = sales_query.filter(models.Sale.branch_id == branch_id)
-            products_query = products_query.filter(models.Product.branch_id == branch_id)
+            products_query = products_query.filter(models.BranchInventory.branch_id == branch_id)
             employees_query = employees_query.filter(models.Employee.branch_id == branch_id)
 
         dashboard = {
             "actual_paid_sales": financial_summary["actual_paid_sales"],
-            "sales_count": sales_query.count(),
-            "active_products": products_query.count(),
+            "sales_count": financial_summary["sales_count"],
+            "active_products": products_query.scalar(),
             "active_employees": employees_query.count(),
             "total_expenses": financial_summary["total_expenses"],
             "operational_difference": financial_summary["operational_difference"],
@@ -931,6 +948,13 @@ def create_app(config=None):
             for row in category_sales
         ]
         low_stock = calculate_low_stock(branch_id=branch_id)
+        manager_linked = role == "manager" and user.employee_id is not None
+        manager_employee = user.employee if manager_linked else None
+        manager_branch = manager_employee.branch_id if manager_employee and manager_employee.status == "active" else None
+        activity = (
+            [] if manager_linked and not any(branch.id == manager_branch for branch in branch_options)
+            else recent_business_actions(user, branch_id, manager_branch)
+        )
         return render_template(
             "dashboard.html",
             dashboard=dashboard,
@@ -940,10 +964,13 @@ def create_app(config=None):
             category_sales=category_sales,
             category_chart=category_chart,
             low_stock=low_stock,
+            recent_activity=activity,
+            can_view_audit=role == "admin",
+            can_view_inventory=role in {"admin", "manager"},
             branch_options=branch_options,
             selected_branch_id=branch_id,
-            filter_start_date=start_value if invalid_dates else date_from.isoformat(),
-            filter_end_date=end_value if invalid_dates else date_to.isoformat(),
+            filter_start_date=start_value,
+            filter_end_date=end_value,
             filter_is_employee=(role == "employee"),
         )
 
@@ -1582,7 +1609,7 @@ def create_app(config=None):
         return render_template(
             "placeholder.html",
             page_title="Смены",
-            message="Управление сменами будет добавлено на следующем этапе разработки."
+            message="Управление сменами отложено. Расписания сотрудников пока недоступны."
         )
 
     @app.route("/products")
@@ -2175,8 +2202,12 @@ def create_app(config=None):
                 )
                 if minimum_stock is None:
                     return inventory_redirect()
-                old_minimum = branch_inventory.minimum_stock
                 try:
+                    if db.engine.dialect.name == "sqlite":
+                        db.session.execute(text("BEGIN IMMEDIATE"))
+                    # Checkout may have committed after the first inventory lookup.
+                    db.session.refresh(branch_inventory, with_for_update=db.engine.dialect.name != "sqlite")
+                    old_minimum = branch_inventory.minimum_stock
                     branch_inventory.minimum_stock = minimum_stock
                     sync_low_stock_notifications(branch_inventory)
                     if old_minimum != minimum_stock:
@@ -2338,11 +2369,15 @@ def create_app(config=None):
             models.InventoryTransaction.id.desc(),
         ).limit(25).all()
 
+        low_stock_only = request.args.get("low_stock") == "1"
         return render_template(
             "inventory.html",
             branches=branches,
             selected_branch=selected_branch,
             branch_inventory_rows=branch_inventory_rows,
+            low_stock_only=low_stock_only,
+            stock_rows=[row for row in branch_inventory_rows if row.stock_quantity <= row.minimum_stock]
+            if low_stock_only else branch_inventory_rows,
             available_products=available_products,
             transaction_rows=transaction_rows,
         )
@@ -2406,7 +2441,7 @@ def create_app(config=None):
         if role not in {"admin", "manager", "employee"}:
             return render_template("403.html", requested_path=request.path), 403
 
-        branches = models.Branch.query.order_by(models.Branch.name.asc()).all()
+        branches = models.Branch.query.order_by(models.Branch.name.asc()).all() if role != "employee" else []
         selected_branch = None
         branch_error = None
 
@@ -2428,7 +2463,7 @@ def create_app(config=None):
             branch_error = "Для работы с кассой сначала необходимо создать филиал."
         else:
             selected_branch, invalid_branch_request = resolve_management_branch(
-                request.args.get("branch_id")
+                request.args.get("branch_id"), branches=branches,
             )
             if invalid_branch_request:
                 flash(
@@ -2449,14 +2484,15 @@ def create_app(config=None):
                 .order_by(models.Product.name.asc(), models.Product.sku.asc())
                 .all()
             )
-            customers = models.Customer.query.order_by(
-                models.Customer.name.asc()
+            customers = db.session.query(models.Customer.id, models.Customer.name).order_by(
+                models.Customer.name.asc(), models.Customer.id.asc(),
             ).all()
 
         return render_template(
             "sales.html",
             branches=branches if role in {"admin", "manager"} else [],
             selected_branch=selected_branch,
+            checkout_scope=hashlib.sha256(user.session_version.encode("ascii")).hexdigest(),
             branch_inventory_rows=branch_inventory_rows,
             customers=customers,
             branch_error=branch_error,
@@ -2573,7 +2609,7 @@ def create_app(config=None):
         if role not in {"admin", "manager", "employee"}:
             return render_template("403.html", requested_path=request.path), 403
 
-        branches = models.Branch.query.order_by(models.Branch.name.asc()).all()
+        branches = models.Branch.query.order_by(models.Branch.name.asc()).all() if role != "employee" else []
         selected_branch = None
         if role in {"admin", "manager"}:
             requested_branch = request.args.get("branch_id")
@@ -2581,7 +2617,7 @@ def create_app(config=None):
                 branch_error = False
             else:
                 selected_branch, branch_error = resolve_management_branch(
-                    requested_branch
+                    requested_branch, branches=branches,
                 )
             if branch_error:
                 flash(
@@ -2604,44 +2640,13 @@ def create_app(config=None):
 
         date_from_value = request.args.get("date_from", "").strip()
         date_to_value = request.args.get("date_to", "").strip()
-        date_from = None
-        date_to = None
         try:
-            if date_from_value:
-                date_from = date.fromisoformat(date_from_value)
-        except ValueError:
-            flash("Укажите корректную начальную дату.", "error")
-            date_from_value = ""
-        try:
-            if date_to_value:
-                date_to = date.fromisoformat(date_to_value)
-        except ValueError:
-            flash("Укажите корректную конечную дату.", "error")
-            date_to_value = ""
-        if date_from is not None and date_to is not None and date_from > date_to:
-            flash("Начальная дата не может быть позже конечной.", "error")
-            date_from = None
-            date_to = None
-            date_from_value = ""
-            date_to_value = ""
+            date_from, date_to = parse_reporting_period(date_from_value, date_to_value)
+        except ReportingDateError as error:
+            flash(f"{error.localized} Показаны записи без фильтра по датам.", "error")
+            date_from = date_to = None
 
-        sales_query = (
-            db.session.query(
-                models.Sale,
-                models.Branch,
-                models.User,
-                models.Customer,
-            )
-            .join(models.Branch, models.Sale.branch_id == models.Branch.id)
-            .outerjoin(
-                models.User,
-                models.Sale.created_by_user_id == models.User.id,
-            )
-            .outerjoin(
-                models.Customer,
-                models.Sale.customer_id == models.Customer.id,
-            )
-        )
+        sales_query = models.Sale.query.join(models.Branch, models.Sale.branch_id == models.Branch.id)
         if selected_branch is not None:
             sales_query = sales_query.filter(
                 models.Sale.branch_id == selected_branch.id
@@ -2650,26 +2655,18 @@ def create_app(config=None):
             sales_query = sales_query.filter(
                 models.Sale.payment_method == payment_method
             )
-        if date_from is not None:
-            sales_query = sales_query.filter(
-                models.Sale.created_at >= datetime.combine(
-                    date_from, datetime.min.time()
-                )
-            )
-        if date_to is not None:
-            sales_query = sales_query.filter(
-                models.Sale.created_at < datetime.combine(
-                    date_to + timedelta(days=1), datetime.min.time()
-                )
-            )
+        sales_query = sales_query.filter(*sale_date_conditions(models.Sale.created_at, date_from, date_to))
 
-        total_sales = sales_query.count()
+        total_sales = sales_query.with_entities(db.func.count()).scalar()
         per_page = 20
         pages = max(1, (total_sales + per_page - 1) // per_page)
         requested_page = request.args.get("page", default=1, type=int) or 1
         page = min(max(requested_page, 1), pages)
         sale_rows = (
-            sales_query.order_by(
+            sales_query.with_entities(models.Sale, models.Branch, models.User, models.Customer)
+            .outerjoin(models.User, models.Sale.created_by_user_id == models.User.id)
+            .outerjoin(models.Customer, models.Sale.customer_id == models.Customer.id)
+            .order_by(
                 models.Sale.created_at.desc(),
                 models.Sale.id.desc(),
             )
@@ -2809,7 +2806,7 @@ def create_app(config=None):
 
     @app.route("/portal/register", methods=["GET", "POST"])
     def customer_portal_register():
-        if session.get("customer_id"):
+        if portal_session_is_current():
             return redirect(url_for("customer_portal_dashboard"))
 
         if request.method == "POST":
@@ -2884,7 +2881,7 @@ def create_app(config=None):
 
     @app.route("/portal/login", methods=["GET", "POST"])
     def customer_portal_login():
-        if session.get("customer_id"):
+        if portal_session_is_current():
             return redirect(url_for("customer_portal_claim"))
 
         if request.method == "POST":
@@ -2924,6 +2921,7 @@ def create_app(config=None):
                 session.clear()
                 session.permanent = True
                 session["customer_id"] = customer.id
+                session["customer_session_version"] = customer.portal_session_version
                 session["portal_csrf_token"] = secrets.token_urlsafe(32)
                 return redirect(url_for("customer_portal_claim"))
 
@@ -2948,9 +2946,9 @@ def create_app(config=None):
     @app.get("/portal")
     @customer_login_required
     def customer_portal_dashboard():
-        customer = db.session.get(models.Customer, session["customer_id"])
-        if customer is None or not customer.password_hash:
-            session.clear()
+        customer = current_portal_customer()
+        if customer is None:
+            clear_portal_session()
             return redirect(url_for("customer_portal_login"))
 
         transactions = (
@@ -2992,16 +2990,15 @@ def create_app(config=None):
     @app.route("/portal/claim", methods=["GET", "POST"])
     @customer_login_required
     def customer_portal_claim():
-        customer_id = session["customer_id"]
         token = request.cookies.get("bms_pending_loyalty_claim", "")
         if re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is None:
             return redirect(url_for("customer_portal_dashboard"))
         token_hash = hash_claim_token(token)
 
         if request.method == "GET":
-            customer = db.session.get(models.Customer, customer_id)
-            if customer is None or not customer.password_hash:
-                session.clear()
+            customer = current_portal_customer()
+            if customer is None:
+                clear_portal_session()
                 return redirect(url_for("customer_portal_login"))
             claim = models.GuestLoyaltyClaim.query.filter_by(
                 token_hash=token_hash
@@ -3042,19 +3039,21 @@ def create_app(config=None):
         if not valid_portal_csrf():
             abort(400)
 
+        customer_id = session["customer_id"]
         try:
             with db.session.begin():
                 if db.engine.dialect.name == "sqlite":
                     db.session.execute(text("BEGIN IMMEDIATE"))
-                customer = db.session.get(models.Customer, customer_id)
+                customer = current_portal_customer()
+                if customer is None:
+                    clear_portal_session()
+                    return redirect(url_for("customer_portal_login"))
                 claim = models.GuestLoyaltyClaim.query.filter_by(
                     token_hash=token_hash
                 ).first()
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
                 if (
-                    customer is None
-                    or not customer.password_hash
-                    or claim is None
+                    claim is None
                     or not hmac.compare_digest(claim.token_hash, token_hash)
                     or claim.claimed_at is not None
                     or claim.expires_at <= now
@@ -3265,6 +3264,36 @@ def create_app(config=None):
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
+    def checkout_response(sale, claim, replayed=False):
+        result = dict(sale.checkout_result)
+        result["receipt_url"] = url_for("sales_receipt", sale_id=sale.id)
+        token = None
+        if claim is not None and claim.claimed_at is None:
+            remaining = (claim.expires_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+            if remaining > 0:
+                candidate = checkout_claim_token(app.secret_key, sale.id, sale.checkout_operation_id)
+                if hmac.compare_digest(claim.token_hash, hash_claim_token(candidate)):
+                    token = candidate
+                    claim_base = resolve_guest_claim_base_url()
+                    if claim_base:
+                        result["guest_claim_qr_data_uri"] = make_claim_qr_data_uri(f"{claim_base}/loyalty/claim#{token}")
+                        result["guest_claim_points"] = claim.points
+                    else:
+                        result["guest_claim_configuration_error"] = (
+                            "QR-код временно недоступен: настройте BMS_PUBLIC_BASE_URL или откройте POS через доступный сети адрес."
+                        )
+        response = make_response(jsonify(success=True, **result), 201)
+        response.headers["Cache-Control"] = "no-store"
+        if replayed:
+            response.headers["Idempotency-Replayed"] = "true"
+        if token is not None:
+            response.set_cookie(
+                f"bms_guest_claim_{sale.id}", token, max_age=max(1, int(remaining)),
+                secure=bool(app.config["PUBLIC_BASE_URL"]) or request.is_secure,
+                httponly=True, samesite="Strict", path=result["receipt_url"],
+            )
+        return response
+
     @app.route("/sales/checkout", methods=["POST"])
     @login_required
     @role_required("admin", "manager", "employee")
@@ -3326,17 +3355,20 @@ def create_app(config=None):
         if customer_id is None and redeem_points:
             return jsonify(error="Для списания бонусов необходимо выбрать клиента."), 400
 
+        operation_id = payload.get("operation_id")
+        if not isinstance(operation_id, str) or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", operation_id,
+        ):
+            return jsonify(error="Некорректный идентификатор операции. Обновите страницу кассы."), 400
+
         user_id = session.get("user_id")
-        claim_token = None
-        guest_claim_points = 0
-        guest_claim_qr_data_uri = None
         try:
             with db.session.begin():
                 if db.engine.dialect.name == "sqlite":
                     # Reserve the write lock before reading stock, serializing competing checkouts.
                     db.session.execute(text("BEGIN IMMEDIATE"))
 
-                user = db.session.get(models.User, user_id)
+                user = db.session.get(models.User, user_id, with_for_update=db.engine.dialect.name != "sqlite")
                 if not _staff_session_matches(user):
                     return _staff_login_required_response()
 
@@ -3364,6 +3396,17 @@ def create_app(config=None):
                 branch = db.session.get(models.Branch, branch_id)
                 if branch is None:
                     raise CheckoutError("Выбранный филиал не найден.")
+
+                fingerprint = hashlib.sha256(json.dumps([
+                    user.session_version, branch.id, customer_id, payment_method, redeem_points, sorted(product_quantities),
+                ], separators=(",", ":")).encode("ascii")).hexdigest()
+                existing_sale = models.Sale.query.filter_by(checkout_operation_id=operation_id).one_or_none()
+                if existing_sale is not None:
+                    if (existing_sale.created_by_user_id != user.id or existing_sale.branch_id != branch.id
+                            or existing_sale.checkout_fingerprint != fingerprint):
+                        return jsonify(error="Операция недоступна. Проверьте историю продаж перед повторным оформлением.",
+                                       code="checkout_operation_conflict"), 409
+                    return checkout_response(existing_sale, existing_sale.guest_loyalty_claim, replayed=True)
 
                 customer = None
                 if customer_id is not None:
@@ -3448,6 +3491,8 @@ def create_app(config=None):
                     discount=Decimal(redeem_points),
                     payment_method=payment_method,
                     created_by_user_id=user.id,
+                    checkout_operation_id=operation_id,
+                    checkout_fingerprint=fingerprint,
                 )
                 db.session.add(sale)
                 db.session.flush()
@@ -3539,6 +3584,7 @@ def create_app(config=None):
                                 operation_id=f"sale-{sale.id}-earn",
                             )
                         )
+                guest_claim = None
                 if customer is not None:
                     customer_balance = customer_balance - redeem_points + earned_points
                 elif customer is None:
@@ -3548,27 +3594,22 @@ def create_app(config=None):
                         ).first()
                     )
                     if sale_loyalty_transaction is None:
-                        claim_token, token_hash = create_claim_token()
+                        claim_token = checkout_claim_token(app.secret_key, sale.id, operation_id)
                         ttl = timedelta(
                             days=app.config["LOYALTY_CLAIM_TTL_DAYS"]
                         )
                         guest_claim_points = calculate_earned_points(amount_paid)
-                        db.session.add(
-                            models.GuestLoyaltyClaim(
-                                sale_id=sale.id,
-                                branch_id=branch.id,
-                                token_hash=token_hash,
-                                points=guest_claim_points,
-                                expires_at=(
-                                    datetime.now(timezone.utc).replace(tzinfo=None)
-                                    + ttl
-                                ),
-                            )
+                        guest_claim = models.GuestLoyaltyClaim(
+                            sale_id=sale.id,
+                            branch_id=branch.id,
+                            token_hash=hash_claim_token(claim_token),
+                            points=guest_claim_points,
+                            expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + ttl,
                         )
+                        db.session.add(guest_claim)
                         db.session.flush()
-                response_data = {
+                sale.checkout_result = {
                     "sale_id": sale.id,
-                    "receipt_url": url_for("sales_receipt", sale_id=sale.id),
                     "branch_id": branch.id,
                     "total_amount": format(sale_total, ".2f"),
                     "amount_paid": format(amount_paid, ".2f"),
@@ -3577,18 +3618,9 @@ def create_app(config=None):
                     "customer_balance": customer_balance if customer is not None else None,
                     "stock": stock_after_sale,
                 }
-                claim_link_base_url = resolve_guest_claim_base_url()
-                if claim_token is not None and claim_link_base_url:
-                    claim_url = f"{claim_link_base_url}/loyalty/claim#{claim_token}"
-                    guest_claim_qr_data_uri = make_claim_qr_data_uri(claim_url)
-                    response_data["guest_claim_qr_data_uri"] = guest_claim_qr_data_uri
-                    response_data["guest_claim_points"] = guest_claim_points
-                elif claim_token is not None:
-                    response_data["guest_claim_configuration_error"] = (
-                        "QR-код временно недоступен: настройте BMS_PUBLIC_BASE_URL или откройте POS через доступный сети адрес."
-                    )
                 add_audit(user, "sale_completed", "sale", sale.id, branch_id=branch.id,
                           after={"total_amount": sale_total, "amount_paid": amount_paid, "item_count": len(priced_items)})
+                response = checkout_response(sale, guest_claim)
         except CheckoutError as error:
             db.session.rollback()
             return jsonify(error=str(error)), 400
@@ -3611,18 +3643,6 @@ def create_app(config=None):
                 error="Не удалось оформить продажу. Изменения не сохранены. Повторите попытку."
             ), 500
 
-        response = make_response(jsonify(success=True, **response_data), 201)
-        response.headers["Cache-Control"] = "no-store"
-        if claim_token is not None:
-            response.set_cookie(
-                f"bms_guest_claim_{response_data['sale_id']}",
-                claim_token,
-                max_age=app.config["LOYALTY_CLAIM_TTL_DAYS"] * 24 * 60 * 60,
-                secure=bool(app.config["PUBLIC_BASE_URL"]) or request.is_secure,
-                httponly=True,
-                samesite="Strict",
-                path=response_data["receipt_url"],
-            )
         return response
 
     @app.route("/customers")
@@ -4009,26 +4029,12 @@ def create_app(config=None):
 
         date_from_value = request.args.get("date_from", "").strip()
         date_to_value = request.args.get("date_to", "").strip()
-        date_from = None
-        date_to = None
         try:
-            if date_from_value:
-                date_from = date.fromisoformat(date_from_value)
-        except ValueError:
-            flash("Укажите корректную начальную дату.", "error")
-            date_from_value = ""
-        try:
-            if date_to_value:
-                date_to = date.fromisoformat(date_to_value)
-        except ValueError:
-            flash("Укажите корректную конечную дату.", "error")
-            date_to_value = ""
-        if date_from is not None and date_to is not None and date_from > date_to:
-            flash("Начальная дата не может быть позже конечной.", "error")
-            date_from = None
-            date_to = None
-            date_from_value = ""
-            date_to_value = ""
+            date_from, date_to = parse_reporting_period(date_from_value, date_to_value)
+        except ReportingDateError as error:
+            flash(f"{error.localized} Показаны записи без фильтра по датам.", "error")
+            date_from = date_to = None
+
         if date_from is not None:
             query = query.filter(models.Expense.date >= date_from)
         if date_to is not None:
@@ -4081,13 +4087,22 @@ def create_app(config=None):
             models.Branch.query.order_by(models.Branch.name.asc()).all(),
         )
 
+    def expense_amount_error(amount):
+        if amount is None or not amount.is_finite() or amount <= 0:
+            return "Сумма расхода должна быть больше нуля."
+        if amount > MAX_MONEY_AMOUNT:
+            return f"Сумма расхода не может превышать {MAX_MONEY_AMOUNT} сом."
+        if amount != amount.quantize(Decimal("0.01")):
+            return "Сумма расхода должна быть указана с точностью до двух знаков после запятой."
+        return None
+
     @app.route("/expenses/new", methods=["GET", "POST"])
     @login_required
     @role_required("admin", "manager")
     def expense_create():
         categories, branches = expense_form_options()
         form_data = {
-            "date": date.today().isoformat(),
+            "date": business_today().isoformat(),
             "amount": "",
             "description": "",
             "category_id": "",
@@ -4100,7 +4115,7 @@ def create_app(config=None):
             }
             if form_data["date"] and len(form_data["date"]) <= 10:
                 try:
-                    parsed_date = date.fromisoformat(form_data["date"])
+                    parsed_date, _ = parse_reporting_period(form_data["date"], "")
                 except ValueError:
                     parsed_date = None
             else:
@@ -4117,10 +4132,9 @@ def create_app(config=None):
             errors = []
             if parsed_date is None:
                 errors.append("Укажите корректную дату расхода.")
-            if amount is None or not amount.is_finite() or amount <= 0:
-                errors.append("Сумма расхода должна быть больше нуля.")
-            elif amount > MAX_MONEY_AMOUNT:
-                errors.append(f"Сумма расхода не может превышать {MAX_MONEY_AMOUNT} сом.")
+            amount_error = expense_amount_error(amount)
+            if amount_error:
+                errors.append(amount_error)
             if not form_data["description"]:
                 errors.append("Укажите описание расхода.")
             elif len(form_data["description"]) > 255:
@@ -4207,7 +4221,7 @@ def create_app(config=None):
         if request.method == "POST":
             form_data = {field: request.form.get(field, "").strip() for field in form_data}
             try:
-                parsed_date = date.fromisoformat(form_data["date"])
+                parsed_date, _ = parse_reporting_period(form_data["date"], "")
             except ValueError:
                 parsed_date = None
             try:
@@ -4222,10 +4236,9 @@ def create_app(config=None):
             errors = []
             if parsed_date is None:
                 errors.append("Укажите корректную дату расхода.")
-            if amount is None or not amount.is_finite() or amount <= 0:
-                errors.append("Сумма расхода должна быть больше нуля.")
-            elif amount > MAX_MONEY_AMOUNT:
-                errors.append(f"Сумма расхода не может превышать {MAX_MONEY_AMOUNT} сом.")
+            amount_error = expense_amount_error(amount)
+            if amount_error:
+                errors.append(amount_error)
             if not form_data["description"]:
                 errors.append("Укажите описание расхода.")
             elif len(form_data["description"]) > 255:
@@ -4301,30 +4314,7 @@ def create_app(config=None):
         else:
             return render_template("403.html", requested_path=request.path), 403
 
-        today = date.today()
-        default_start = today.replace(day=1)
-        try:
-            default_start = (datetime(today.year, today.month, 1) - timedelta(days=334)).date()
-        except ValueError:
-            default_start = today - timedelta(days=334)
-        start_value = request.args.get("start_date", default_start.isoformat()).strip()
-        end_value = request.args.get("end_date", today.isoformat()).strip()
-
-        invalid_dates = False
-        try:
-            date_from = date.fromisoformat(start_value)
-        except (TypeError, ValueError):
-            date_from = default_start
-            invalid_dates = True
-        try:
-            date_to = date.fromisoformat(end_value)
-        except (TypeError, ValueError):
-            date_to = today
-            invalid_dates = True
-        if date_from > date_to:
-            invalid_dates = True
-        if invalid_dates:
-            flash("Некорректный диапазон дат. Исправьте начальную и конечную даты.", "error")
+        today, date_from, date_to, start_value, end_value = dashboard_reporting_period()
 
         branch_performance = calculate_branch_performance(
             date_from=date_from,
@@ -4338,8 +4328,8 @@ def create_app(config=None):
             target_progress=target_progress,
             can_edit_targets=(role == "admin"),
             current_progress_date=today.isoformat(),
-            filter_start_date=start_value if invalid_dates else date_from.isoformat(),
-            filter_end_date=end_value if invalid_dates else date_to.isoformat(),
+            filter_start_date=start_value,
+            filter_end_date=end_value,
         )
 
     @app.route("/branch-reports")
@@ -4347,7 +4337,6 @@ def create_app(config=None):
     @role_required("admin", "manager", "employee")
     def branch_sales_report():
         from app.branch_reports import (
-            MAX_REPORT_PERIOD_DAYS,
             build_monthly_branch_comparison_workbook,
             build_monthly_branch_sales_workbook,
             calculate_monthly_branch_sales_comparison,
@@ -4376,7 +4365,7 @@ def create_app(config=None):
         else:
             return render_template("403.html", requested_path=request.path), 403
 
-        today = date.today()
+        today = business_today()
         month_value = request.args.get("month", today.strftime("%Y-%m")).strip()
         try:
             if len(month_value) != 7:
@@ -4413,55 +4402,21 @@ def create_app(config=None):
                 comparison_report=None,
                 error="Укажите обе даты периода: начало и конец.",
             ), 400
-        if start_date_value:
-            try:
-                start_date = date.fromisoformat(start_date_value)
-                end_date = date.fromisoformat(end_date_value)
-                if (
-                    start_date.isoformat() != start_date_value
-                    or end_date.isoformat() != end_date_value
-                ):
-                    raise ValueError
-            except (TypeError, ValueError):
-                return render_template(
-                    "branch_report.html",
-                    branches=available_branches,
-                    selected_branch_id=request.args.get("branch_id"),
-                    selected_month=month_value,
-                    selected_start_date=start_date_value,
-                    selected_end_date=end_date_value,
-                    report=None,
-                    comparison_report=None,
-                    error="Укажите корректные даты в формате ГГГГ-ММ-ДД.",
-                ), 400
-            try:
-                start_date, end_date, _ = resolve_report_period(
-                    report_month.year,
-                    report_month.month,
-                    start_date,
-                    end_date,
-                )
-            except ValueError as error:
-                error_message = str(error)
-                if "on or before" in error_message:
-                    error_message = "Дата начала периода не может быть позже даты окончания."
-                elif "cannot exceed" in error_message:
-                    error_message = (
-                        f"Период не может превышать {MAX_REPORT_PERIOD_DAYS} дней."
-                    )
-                else:
-                    raise
-                return render_template(
-                    "branch_report.html",
-                    branches=available_branches,
-                    selected_branch_id=request.args.get("branch_id"),
-                    selected_month=month_value,
-                    selected_start_date=start_date_value,
-                    selected_end_date=end_date_value,
-                    report=None,
-                    comparison_report=None,
-                    error=error_message,
-                ), 400
+        try:
+            start_date, end_date = parse_reporting_period(start_date_value, end_date_value)
+            resolve_report_period(report_month.year, report_month.month, start_date, end_date)
+        except ReportingDateError as error:
+            return render_template(
+                "branch_report.html",
+                branches=available_branches,
+                selected_branch_id=request.args.get("branch_id"),
+                selected_month=month_value,
+                selected_start_date=start_date_value,
+                selected_end_date=end_date_value,
+                report=None,
+                comparison_report=None,
+                error=error.localized,
+            ), 400
 
         requested_branch_id = request.args.get("branch_id")
         comparison_requested = requested_branch_id == "all"

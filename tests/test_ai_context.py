@@ -64,9 +64,9 @@ class AiContextTests(unittest.TestCase):
             db.session.flush()
             db.session.add_all([
                 Sale(branch_id=self.branch_a.id, total_amount=Decimal("100.00"), discount=Decimal("20.00"), payment_method="cash", created_at=datetime(2026, 6, 1, 0, 0)),
-                Sale(branch_id=self.branch_a.id, total_amount=Decimal("50.00"), discount=Decimal("0.00"), payment_method="card", created_at=datetime(2026, 6, 3, 23, 59, 59)),
+                Sale(branch_id=self.branch_a.id, total_amount=Decimal("50.00"), discount=Decimal("0.00"), payment_method="card", created_at=datetime(2026, 6, 3, 17, 59, 59)),
                 Sale(branch_id=self.branch_b.id, total_amount=Decimal("200.00"), discount=Decimal("30.00"), payment_method="cash", created_at=datetime(2026, 6, 2, 12, 0)),
-                Sale(branch_id=self.branch_b.id, total_amount=Decimal("999.00"), discount=Decimal("0.00"), payment_method="cash", created_at=datetime(2026, 5, 31, 23, 59, 59)),
+                Sale(branch_id=self.branch_b.id, total_amount=Decimal("999.00"), discount=Decimal("0.00"), payment_method="cash", created_at=datetime(2026, 5, 31, 17, 59, 59)),
                 Sale(branch_id=self.branch_a.id, total_amount=Decimal("999.00"), discount=Decimal("0.00"), payment_method="cash", created_at=datetime(2026, 6, 4, 0, 0)),
                 Expense(date=date(2026, 6, 1), amount=Decimal("15.00"), description="Private expense note", category_id=expense_category.id, category="Context category", branch_id=self.branch_a.id),
                 Expense(date=date(2026, 6, 2), amount=Decimal("25.00"), description="Another private note", category_id=expense_category.id, category="Context category", branch_id=self.branch_b.id),

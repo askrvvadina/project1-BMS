@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
-{% block title %}AI Бизнес-ассистент | BMS{% endblock %}
-{% block page_title %}AI Бизнес-ассистент{% endblock %}
+{% block title %}Бизнес-ассистент | BMS{% endblock %}
+{% block page_title %}Бизнес-ассистент{% endblock %}
 
 {% block extra_head %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/ai_assistant.css') }}">
@@ -9,21 +9,33 @@
 {% endblock %}
 
 {% block content %}
+<div class="ai-workspace" data-conversations="{{ url_for('ai_chat_collection') }}">
+    <div class="ai-mobile-bar">
+        <button type="button" class="secondary-btn" id="ai-history-toggle" aria-controls="ai-history" aria-expanded="false">История чатов</button>
+    </div>
+    <aside class="panel-card ai-history" id="ai-history" aria-labelledby="ai-history-title" hidden>
+        <h2 id="ai-history-title">История чатов</h2>
+        <button type="button" class="primary-btn ai-new-chat">Новый чат</button>
+        <p class="ai-history-status" role="status">Загрузка чатов…</p>
+        <nav class="ai-chat-list" aria-label="Сохранённые чаты"></nav>
+    </aside>
 <section class="panel-card ai-chat" aria-labelledby="ai-chat-title">
     <header class="panel-header ai-chat-header">
         <div>
-            <h2 id="ai-chat-title">Аналитика, бизнес-советы и рынок</h2>
+            <h2 id="ai-chat-title" tabindex="-1">Новый чат</h2>
             <p>Отчётный период BMS: {{ start_date.strftime('%d.%m.%Y') }}–{{ end_date.strftime('%d.%m.%Y') }}.</p>
         </div>
-        <p class="ai-advisory">AI даёт рекомендации. Проверяйте выводы по отчётам BMS перед принятием решений.</p>
+        <div class="ai-chat-actions" hidden>
+            <button type="button" class="text-btn ai-rename-chat">Переименовать</button>
+            <button type="button" class="text-btn ai-delete-chat">Удалить</button>
+        </div>
+        <p class="ai-advisory">ИИ даёт рекомендации. Проверяйте выводы по отчётам BMS перед принятием решений.</p>
     </header>
 
     <div class="ai-chat-body">
+        <button class="text-btn ai-older" type="button" hidden>Загрузить более ранние сообщения</button>
         <div class="ai-transcript" role="log" aria-label="Сообщения" tabindex="0">
-            <article class="ai-message">
-                <strong>AI-ассистент</strong>
-                <p>Спросите о показателях BMS, продвижении, ассортименте или тенденциях рынка.</p>
-            </article>
+            <p class="ai-empty">Спросите о показателях BMS, продвижении, ассортименте или тенденциях рынка.</p>
         </div>
         <div class="ai-suggestions" role="group" aria-label="Примеры вопросов">
             {% for question in [
@@ -47,7 +59,8 @@
                 aria-describedby="ai-question-hint" placeholder="Например, как менялись продажи в этом месяце?"></textarea>
             <button class="primary-btn" type="submit">Отправить</button>
         </div>
-        <p id="ai-question-hint">Gemini получает ваш вопрос, недавние реплики и сводные данные доступных вам филиалов. Не вводите персональные данные или пароли.</p>
+        <p id="ai-question-hint">Чаты сохраняются в BMS. Gemini получает вопрос и подходящие реплики для уточнений, а для анализа BMS — сводку доступных филиалов. Не вводите персональные данные, пароли или ключи.</p>
     </form>
 </section>
+</div>
 {% endblock %}

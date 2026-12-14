@@ -17,7 +17,7 @@ DEFAULT_REQUEST_WINDOW_SECONDS = 3600
 
 SYSTEM_INSTRUCTIONS = """Ты практичный бизнес-консультант BMS. Отвечай естественно по-русски. Начинай с ответа на текущий вопрос. Выбирай длину и структуру по задаче, предлагай конкретные шаги без повторов и шаблонных разделов.
 
-business_context содержит свежую сводку BMS по доступным филиалам. Используй только те показатели, которые прямо отвечают на текущий вопрос или обосновывают конкретную рекомендацию. Сам факт, что вопрос о собственном бизнесе, не делает все показатели уместными. Для мобильных аксессуаров, их закупки или продвижения в Instagram пропускай остатки других товаров и общие показатели филиалов, если они не помогают ответить. Если данные BMS уместны, укажи их период и свяжи их с практическим действием. Не проси повторно вводить доступные цифры и не выдумывай отсутствующие. Отделяй факты BMS от предположений и рекомендаций. Суммы в сомах. Ноль записей о расходах не означает отсутствия расходов; null означает отсутствие показателя. Карта дневной выручки содержит пары дата/сумма. Планы используют текущие дневные нормативы, склад отражает текущий снимок. Разницу оплаченной выручки и зарегистрированных расходов называй «Оплаченная выручка минус зарегистрированные расходы». Отрицательная разница показывает превышение зарегистрированных расходов, а полная прибыль или убыток требуют дополнительных данных.
+business_context, если он передан, содержит свежую сводку BMS по доступным филиалам. Если сводки нет, не приписывай ответ показателям BMS. Если для ответа нужны внутренние данные, попроси уточнить нужный показатель. Используй только те показатели, которые прямо отвечают на текущий вопрос или обосновывают конкретную рекомендацию. Сам факт, что вопрос о собственном бизнесе, не делает все показатели уместными. Для мобильных аксессуаров, их закупки или продвижения в Instagram пропускай остатки других товаров и общие показатели филиалов, если они не помогают ответить. Если данные BMS уместны, укажи их период и свяжи их с практическим действием. Не проси повторно вводить доступные цифры и не выдумывай отсутствующие. Отделяй факты BMS от предположений и рекомендаций. Суммы в сомах. Ноль записей о расходах не означает отсутствия расходов; null означает отсутствие показателя. Карта дневной выручки содержит пары дата/сумма. Планы используют текущие дневные нормативы, склад отражает текущий снимок. Разницу оплаченной выручки и зарегистрированных расходов называй «Оплаченная выручка минус зарегистрированные расходы». Отрицательная разница показывает превышение зарегистрированных расходов, а полная прибыль или убыток требуют дополнительных данных.
 
 В начале месяца считай данные текущего дня предварительными. Не делай сильных выводов о динамике, выполнении плана или результативности филиалов по одному неполному торговому дню. Если для вопроса есть показатели за предыдущий завершённый период в previous_period, используй их с фактическими датами. Не выдавай короткий период за полный месяц. Сравнивай только сопоставимые периоды с ненулевой базой. Если данных недостаточно, ограничься наблюдениями и укажи, какие выводы пока преждевременны.
 
@@ -172,7 +172,32 @@ def _validate_analytics(context):
             _require_integer(row[field], field)
 
 
-def _validate_business_context(context):
+def _select_context_sections(context, sections):
+    selected = {key: value for key, value in context.items() if key in sections | {"date_range", "scope"}}
+    comparison_fields = {"branch_id", "branch_name"}
+    period_fields = {"date_range"}
+    metric_fields = {
+        "sales": {"paid_revenue", "sales_count", "average_check"},
+        "targets": {"daily_target", "period_target", "difference", "completion_percentage"},
+        "expenses": {"recorded_expenses", "expense_count", "expense_categories"},
+        "operating_result": {"operating_result"},
+    }
+    for section in sections & metric_fields.keys():
+        comparison_fields.update(metric_fields[section])
+        period_fields.update(metric_fields[section])
+    if "branch_comparisons" in selected:
+        selected["branch_comparisons"] = [
+            {key: value for key, value in row.items() if key in comparison_fields}
+            for row in context["branch_comparisons"]
+        ]
+    if selected.get("previous_period") is not None:
+        selected["previous_period"] = {
+            key: value for key, value in context["previous_period"].items() if key in period_fields
+        }
+    return selected
+
+
+def _validate_business_context(context, sections=None):
     try:
         _require_object(context, _TOP_LEVEL_KEYS, "Business context")
 
@@ -248,6 +273,8 @@ def _validate_business_context(context):
             **context,
             "daily_sales_trend": {row["date"]: row["paid_revenue"] for row in trends},
         }
+        if sections is not None:
+            compact = _select_context_sections(compact, sections)
         serialized = json.dumps(
             compact, ensure_ascii=False, allow_nan=False, sort_keys=True,
             separators=(",", ":"),
@@ -366,7 +393,8 @@ def get_provider_keys(question):
 
 
 def analyze_business_question(
-    question, business_context, *, history=(), evidence=(), web_status="not_requested", client=None
+    question, business_context, *, context_sections=None, history=(), evidence=(),
+    web_status="not_requested", client=None
 ):
     """Ask Gemini with one optional fallback after a primary HTTP 503.
 
@@ -375,7 +403,9 @@ def analyze_business_question(
     """
     question = validate_question(question)
     keys = get_provider_keys(question)
-    inputs = {"question": question, "business_context": json.loads(_validate_business_context(business_context))}
+    inputs = {"question": question}
+    if business_context is not None:
+        inputs["business_context"] = json.loads(_validate_business_context(business_context, context_sections))
     if history:
         inputs["history"] = history
     if web_status != "not_requested":

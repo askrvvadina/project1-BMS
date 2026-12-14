@@ -43,9 +43,10 @@ _PUBLIC_REGIONS = (
 )
 _RESEARCH_INTENT = re.compile(
     r"тренд|популярн|рыночн\w* (?:возможност|спрос)|спрос\w* (?:на рынке|сейчас)|"
-    r"(?:обзор|исследовани\w*|анализ) рынк|исследуй рынок|"
+    r"(?:обзор|исследовани\w*|анализ|размер|объ[её]м|состояни\w*|прогноз|рост|динамик\w*) рынк|"
+    r"исследуй рынок|(?:сравни|сопоставь).{0,100}с рынк|"
     r"\bконкурент(?:ы|ов|ами|ах)\b|нов(?:ые|ейшие) технолог|новост|веб[- ]?поиск|в интернете|"
-    r"\b(?:trends?|competitors?|market (?:research|opportunities)|latest|emerging technologies)\b"
+    r"\b(?:trends?|competitors?|market (?:research|opportunities|size|forecast)|latest|emerging technologies)\b"
 )
 _RECENT = re.compile(r"сейчас|(?:на )?сегодня|актуальн|новинк|в этом году|свеж|\bcurrent\b")
 _MARKET = re.compile(

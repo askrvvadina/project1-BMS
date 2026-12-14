@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from uuid import uuid4
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -12,7 +13,7 @@ from app import create_app, db
 from app.audit import add_audit
 from app.models import (
     AuditLog, Branch, BranchInventory, BranchSalesTarget, Category, Employee, Expense,
-    ExpenseCategory, InventoryTransaction, Product, Sale, User,
+    ExpenseCategory, InventoryTransaction, Notification, Product, Sale, User,
 )
 from migrations.phase12_audit_log import migrate
 from staff_session import set_staff_session, staff_form_token
@@ -80,6 +81,96 @@ class AuditLogTests(unittest.TestCase):
         self.assertNotIn("private-", " ".join(logs.output))
         self.assertNotIn(token, " ".join(logs.output))
         self.assertEqual(self.events(), [])
+
+    def test_dashboard_recent_actions_are_newest_first_and_scoped(self):
+        with self.app.app_context():
+            manager = db.session.get(User, self.ids["manager"])
+            manager.employee = Employee(full_name="Assigned manager", position="Manager", branch_id=self.main,
+                                        hire_date=date(2026, 1, 1))
+            records = []
+            for index in range(7):
+                actor_id = self.ids["employee"] if index == 4 else self.ids["manager"]
+                records.append(AuditLog(user_id=actor_id, actor_user_id=actor_id, actor_name=f"Staff-{index}",
+                                        action="sale_completed", object_type="sale", branch_id=self.main,
+                                        description=f"Test action {index}", created_at=datetime(2026, 11, 24, 18)))
+            records.extend([
+                AuditLog(user_id=manager.id, action="sale_completed", object_type="sale", branch_id=self.other,
+                         description="Other branch sale marker", created_at=datetime(2026, 11, 25, 3)),
+                AuditLog(user_id=manager.id, action="user_created", object_type="user", branch_id=self.main,
+                         description="Restricted staff marker", created_at=datetime(2026, 11, 25, 3)),
+            ])
+            db.session.add_all(records)
+            db.session.commit()
+
+        def widget(client, **filters):
+            response = client.get("/", query_string=filters)
+            self.assertEqual(response.status_code, 200)
+            return response.get_data(as_text=True).split('<section class="panel-card activity-panel">')[1].split("</section>")[0]
+
+        admin = widget(self.admin, branch_id=self.main)
+        self.assertIn(f'href="/audit-log?branch_id={self.main}"', admin)
+        self.assertIn("Restricted staff marker", admin)
+        self.assertNotIn("Test action 2", admin)
+        self.assertLess(admin.index("Test action 6"), admin.index("Test action 5"))
+        self.assertEqual(admin.count("<tr>"), 6)
+        manager = widget(self.manager)
+        self.assertIn("Test action 2", manager)
+        self.assertNotIn("Other branch sale marker", manager)
+        self.assertNotIn("Restricted staff marker", manager)
+        self.assertNotIn("Показать все", manager)
+        self.assertIn("Main branch", manager)
+        self.assertIn("25.11.2026 00:00", manager)
+        employee = widget(self.employee, branch_id=self.other)
+        self.assertIn("Test action 4", employee)
+        self.assertNotIn("Test action 6", employee)
+        self.assertNotIn("Показать все", employee)
+        self.assertEqual(len(self.events()), 9)
+
+    def test_dashboard_low_stock_links_to_filtered_inventory_without_writes(self):
+        with self.app.app_context():
+            db.session.get(BranchInventory, self.stock).stock_quantity = 0
+            high = Product(name="High stock marker", sku="P2", category_id=self.category, branch_id=self.main,
+                           purchase_price=1, selling_price=2)
+            db.session.add(BranchInventory(branch_id=self.main, product=high, stock_quantity=10, minimum_stock=2))
+            db.session.commit()
+        dashboard = self.admin.get(f"/?branch_id={self.main}").get_data(as_text=True)
+        self.assertIn(f'href="/inventory?branch_id={self.main}&amp;low_stock=1#inventory-stock"', dashboard)
+        self.assertIn("<td>Test product</td><td>Main branch</td><td>0</td><td>2</td>", dashboard)
+        filtered = self.manager.get(f"/inventory?branch_id={self.main}&low_stock=1").get_data(as_text=True)
+        filtered = filtered.split('inventory-stock-panel')[1].split("</section>")[0]
+        self.assertIn("Test product", filtered)
+        self.assertNotIn("High stock marker", filtered)
+        employee = self.employee.get("/").get_data(as_text=True)
+        self.assertIn("<td>Test product</td>", employee)
+        self.assertNotIn("Проверить", employee)
+        self.assertEqual(self.employee.get("/inventory?low_stock=1").status_code, 403)
+        with self.app.app_context():
+            self.assertEqual(Notification.query.count(), 0)
+            self.assertEqual(AuditLog.query.count(), 0)
+
+    def test_audit_date_filter_uses_half_open_bishkek_day(self):
+        with self.app.app_context():
+            for label, timestamp in (
+                ("Previous day marker", datetime(2026, 11, 24, 17, 59, 59, 999999)),
+                ("Start of day marker", datetime(2026, 11, 24, 18)),
+                ("End of day marker", datetime(2026, 11, 25, 17, 59, 59, 999999)),
+                ("Next day marker", datetime(2026, 11, 25, 18)),
+            ):
+                db.session.add(AuditLog(user_id=self.ids["admin"], action="sale_completed", object_type="sale",
+                                        description=label, created_at=timestamp))
+            db.session.flush()
+            # Older SQLite records may omit the fractional-second suffix.
+            db.session.execute(db.text("UPDATE audit_logs SET created_at = substr(created_at, 1, 19) "
+                                       "WHERE description IN ('Start of day marker', 'Next day marker')"))
+            db.session.commit()
+        html = self.admin.get("/audit-log?date_from=2026-11-25&date_to=2026-11-25").get_data(as_text=True)
+        self.assertIn("Start of day marker", html)
+        self.assertIn("End of day marker", html)
+        self.assertNotIn("Previous day marker", html)
+        self.assertNotIn("Next day marker", html)
+        self.assertIn("25.11.2026 00:00:00", html)
+        self.assertIn("25.11.2026 23:59:59", html)
+        self.assertIn("Дата и время (Бишкек)", html)
 
     def test_provisioning_activation_role_changes_and_actor_history(self):
         runner = self.app.test_cli_runner()
@@ -158,6 +249,7 @@ class AuditLogTests(unittest.TestCase):
         ):
             self.assertEqual(self.manager.post("/inventory", data=data).status_code, 302)
         self.assertEqual(self.employee.post("/sales/checkout", json={
+            "operation_id": str(uuid4()),
             "branch_id": self.other, "payment_method": "cash", "items": [{"product_id": self.product, "quantity": 1}],
         }).status_code, 201)
         form = {"name": "New product", "sku": "P2", "branch_id": self.main, "category_id": self.category,
@@ -210,6 +302,7 @@ class AuditLogTests(unittest.TestCase):
                 }).status_code, 302)
             with self.assertLogs(self.app.logger, "INFO"):
                 self.assertEqual(self.employee.post("/sales/checkout", json={
+                    "operation_id": str(uuid4()),
                     "payment_method": "cash", "items": [{"product_id": self.product, "quantity": 1}],
                 }).status_code, 409)
             with self.assertRaises(OperationalError):
@@ -234,7 +327,7 @@ class AuditLogTests(unittest.TestCase):
             add_audit(db.session.get(User, self.ids["admin"]), "sale_completed", "sale", 2003, branch_id=self.main)
             db.session.flush()
             for entry in AuditLog.query.all():
-                entry.created_at = datetime(2026, 11, 25, 23, 59, 59) if entry.object_id != 2003 else datetime(2026, 11, 26)
+                entry.created_at = datetime(2026, 11, 25, 17, 59, 59) if entry.object_id != 2003 else datetime(2026, 11, 25, 18)
             db.session.add(AuditLog(user_id=self.ids["manager"], action="legacy", object_type="sale", object_id=2004,
                                     created_at=datetime(2026, 11, 24)))
             db.session.commit()
